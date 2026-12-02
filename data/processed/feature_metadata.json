@@ -1,17 +1,19 @@
 {
-  "sample_start": "2012-01-01",
+  "sample_start": "2011-06-01",
   "sample_end": "2024-12-01",
-  "total_observations": 156,
+  "total_observations": 163,
   "target_variable": "npl_diff",
+  "max_lags_evaluated": 6,
+  "ccf_train_end": null,
   "raw_stationarity_tests": [
     {
       "Variable": "npl_consumer",
-      "ADF Stat": -2.9223,
-      "ADF p-value": 0.0428,
-      "KPSS Stat": 0.7042,
-      "KPSS p-value": 0.0132,
-      "Estacionaria": "Sí",
-      "Diagnóstico": "Estacionaria con quiebre estructural / tendencia determinística"
+      "ADF Stat": -1.6129,
+      "ADF p-value": 0.4765,
+      "KPSS Stat": 1.0433,
+      "KPSS p-value": 0.01,
+      "Estacionaria": "No",
+      "Diagnóstico": "No estacionaria / Raíz Unitaria I(1) [ADF no rechaza H0, KPSS rechaza H0]"
     },
     {
       "Variable": "policy_rate",
@@ -53,36 +55,36 @@
   "transformed_stationarity_tests": [
     {
       "Variable": "npl_diff",
-      "ADF Stat": -3.2557,
-      "ADF p-value": 0.017,
-      "KPSS Stat": 0.0444,
+      "ADF Stat": -3.6766,
+      "ADF p-value": 0.0045,
+      "KPSS Stat": 0.0434,
       "KPSS p-value": 0.1,
       "Estacionaria": "Sí",
       "Diagnóstico": "Estacionaria I(0) [ADF rechaza H0, KPSS no rechaza H0]"
     },
     {
       "Variable": "npl_level",
-      "ADF Stat": -2.8004,
-      "ADF p-value": 0.0582,
-      "KPSS Stat": 0.6597,
-      "KPSS p-value": 0.0172,
+      "ADF Stat": -1.707,
+      "ADF p-value": 0.4275,
+      "KPSS Stat": 1.1176,
+      "KPSS p-value": 0.01,
       "Estacionaria": "No",
       "Diagnóstico": "No estacionaria / Raíz Unitaria I(1) [ADF no rechaza H0, KPSS rechaza H0]"
     },
     {
       "Variable": "npl_logit",
-      "ADF Stat": -2.8478,
-      "ADF p-value": 0.0518,
-      "KPSS Stat": 0.6356,
-      "KPSS p-value": 0.0194,
+      "ADF Stat": -1.3184,
+      "ADF p-value": 0.6207,
+      "KPSS Stat": 1.2881,
+      "KPSS p-value": 0.01,
       "Estacionaria": "No",
       "Diagnóstico": "No estacionaria / Raíz Unitaria I(1) [ADF no rechaza H0, KPSS rechaza H0]"
     },
     {
       "Variable": "d_npl_logit",
-      "ADF Stat": -3.6564,
-      "ADF p-value": 0.0048,
-      "KPSS Stat": 0.0468,
+      "ADF Stat": -4.0485,
+      "ADF p-value": 0.0012,
+      "KPSS Stat": 0.0545,
       "KPSS p-value": 0.1,
       "Estacionaria": "Sí",
       "Diagnóstico": "Estacionaria I(0) [ADF rechaza H0, KPSS no rechaza H0]"
@@ -163,39 +165,43 @@
   "selected_lags": {
     "gdp_growth_yoy": {
       "optimal_lag": 3,
-      "correlation": -0.1896,
+      "correlation": -0.8453,
       "is_significant": true,
       "sign_ok": true
     },
     "policy_rate_diff": {
-      "optimal_lag": 8,
-      "correlation": 0.1903,
+      "optimal_lag": 4,
+      "correlation": -0.2184,
       "is_significant": true,
-      "sign_ok": true
+      "sign_ok": false
     },
     "inflation_diff": {
-      "optimal_lag": 9,
-      "correlation": 0.1386,
+      "optimal_lag": 5,
+      "correlation": 0.042,
       "is_significant": false,
       "sign_ok": true
     },
     "fx_depreciation_mom": {
-      "optimal_lag": 12,
-      "correlation": 0.1064,
+      "optimal_lag": 3,
+      "correlation": 0.0981,
       "is_significant": false,
       "sign_ok": true
     }
   },
   "final_vifs": {
-    "gdp_growth_yoy_lag3": 1.019,
-    "policy_rate_diff_lag8": 1.148,
-    "inflation_diff_lag9": 1.143,
-    "fx_depreciation_mom_lag12": 1.013
+    "gdp_growth_yoy_lag3": 1.18,
+    "policy_rate_diff_lag4": 1.338,
+    "inflation_diff_lag5": 1.158,
+    "fx_depreciation_mom_lag3": 1.019
   },
   "final_features": [
     "gdp_growth_yoy_lag3",
-    "policy_rate_diff_lag8",
-    "inflation_diff_lag9",
-    "fx_depreciation_mom_lag12"
+    "policy_rate_diff_lag4",
+    "inflation_diff_lag5",
+    "fx_depreciation_mom_lag3"
+  ],
+  "calendar_features": [
+    "cal_gratificacion",
+    "cal_arranque_anio"
   ]
 }

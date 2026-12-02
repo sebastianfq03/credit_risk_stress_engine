@@ -1,0 +1,5 @@
+Modelo,Ventanas,RMSE_pp,MAE_pp,MAPE_Nivel_pct,Perdida_Asim_2x,Theil_U_vs_Naive,DM_Stat_vs_Naive,DM_pval_vs_Naive
+Naive (Random Walk),15,1.4969,0.8297,14.45,1.3299,1.0,0.0,1.0
+AR(1) Univariado,15,1.4894,0.8683,15.24,1.4267,0.995,-0.1601,0.873
+SARIMAX Multivariado,15,0.8075,0.4125,7.15,0.6387,0.5394,-2.1016,0.037
+VAR(p) Multivariado,15,1.6389,0.7175,12.39,0.9181,1.0948,0.3396,0.7345

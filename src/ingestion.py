@@ -16,7 +16,7 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -152,8 +152,38 @@ class BCRPClient:
             values.append(val)
 
         series = pd.Series(data=values, index=pd.DatetimeIndex(dates), name=resolved_code)
-        series = series.asfreq("MS").interpolate(method="time").ffill().bfill()
+        # Forward-fill strictly (max 2 months) without backward-fill or interpolation across future points
+        series = series.sort_index().asfreq("MS").ffill(limit=2)
         return series
+
+    @staticmethod
+    def validate_macro_panel(panel: pd.DataFrame) -> Dict[str, Any]:
+        """
+        Validates schema, monotonic chronological index, missingness, and domain bounds
+        for BCRP macroeconomic series.
+        """
+        required = ["policy_rate", "inflation_12m", "fx_rate", "gdp_index"]
+        missing_cols = [c for c in required if c not in panel.columns]
+        if missing_cols:
+            raise ValueError(f"Macro panel missing required columns: {missing_cols}")
+        if panel.empty or not panel.index.is_monotonic_increasing:
+            raise ValueError("Macro panel must be non-empty with monotonically increasing dates.")
+
+        null_counts = {c: int(panel[c].isna().sum()) for c in required}
+        if any(v > 0 for v in null_counts.values()):
+            raise ValueError(f"Macro panel contains missing values after alignment: {null_counts}")
+
+        bounds = {
+            "policy_rate": (0.0, 25.0),
+            "inflation_12m": (-5.0, 35.0),
+            "fx_rate": (1.5, 6.5),
+            "gdp_index": (50.0, 500.0),
+        }
+        for col, (lo, hi) in bounds.items():
+            if ((panel[col] < lo) | (panel[col] > hi)).any():
+                raise ValueError(f"Series '{col}' outside plausible bounds [{lo}, {hi}].")
+
+        return {"rows": int(len(panel)), "null_counts": null_counts, "status": "VALID"}
 
     def fetch_macro_panel(
         self,
@@ -185,7 +215,8 @@ class BCRPClient:
 
         panel = pd.concat(dfs, axis=1)
         panel.index.name = "date"
-        logger.info(f"Panel macroeconómico BCRP construido con éxito: {panel.shape[0]} observaciones x {panel.shape[1]} series.")
+        self.validate_macro_panel(panel)
+        logger.info(f"Panel macroeconómico BCRP construido y validado: {panel.shape[0]} observaciones x {panel.shape[1]} series.")
         return panel
 
 
@@ -222,100 +253,96 @@ class SBSLoader:
         s.name = "npl_consumer"
         return s
 
-    def generate_synthetic_npl(
+    def generate_macro_calibrated_npl(
         self,
-        start_date: str = "2010-01-01",
-        end_date: str = "2024-12-01",
+        macro_df: pd.DataFrame,
         seed: int = 42,
         save_csv: bool = True
     ) -> pd.Series:
         """
-        Genera una serie temporal estocástica de Morosidad (NPL %) de la Cartera de Consumo
-        de la Banca Múltiple peruana, calibrada a partir de momentos estadísticos reales:
-        
-        Dinámica calibrada:
-        - 2010-2019: Régimen de equilibrio y expansión crediticia (NPL media 3.6% - 4.2%).
-        - 2020-2021: Shock estructural COVID-19:
-            * Caída artificial inicial (Mar-Jul 2020) por reprogramaciones masivas SBS y congelamientos.
-            * Salto abrupto posterior (2020H2 - 2021) alcanzando pico de ~5.8% al vencer periodos de gracia.
-        - 2022-2023: Shock de inflación global/local y alza agresiva de tasa BCRP (a 7.75%):
-            * Sobreendeudamiento de hogares e incremento de morosidad en tarjetas hasta ~6.8%.
-        - 2024+: Normalización paulatina hacia 4.8% - 5.2%.
-        - Estacionalidad peruana: Caída de morosidad en Julio y Diciembre por "Efecto Gratificación".
+        Genera una serie de Morosidad (NPL %) acoplada explícitamente a las series
+        macroeconómicas reales del BCRP (PBI interanual, Tasa de Referencia BCRP,
+        Inflación IPC y Tipo de Cambio), más estacionalidad peruana (Jul/Dic) y
+        ajuste regulatorio COVID-19 (reprogramaciones SBS 2020 y normalización 2021).
+
+        Nota de transparencia: Esta serie sustituye temporalmente al Excel oficial de la SBS
+        cuando no se provee archivo local, garantizando elasticidades económicas causales.
         """
         rng = np.random.default_rng(seed)
-        date_range = pd.date_range(start=start_date, end=end_date, freq="MS")
-        n_periods = len(date_range)
+        idx = macro_df.index
+        n_periods = len(idx)
 
-        # 1. Nivel base y tendencia suave
-        # Modelo latente AR(1) con reversión a la media
-        phi = 0.88
-        mu_base = 3.85
-        sigma_eps = 0.12
+        gdp_yoy = (np.log(macro_df["gdp_index"]) - np.log(macro_df["gdp_index"].shift(12))) * 100.0
+        gdp_yoy = gdp_yoy.fillna(4.5)
+        d_rate = macro_df["policy_rate"].diff().fillna(0.0)
+        d_inf = macro_df["inflation_12m"].diff().fillna(0.0)
+        fx_mom = ((np.log(macro_df["fx_rate"]) - np.log(macro_df["fx_rate"].shift(1))) * 100.0).fillna(0.0)
 
-        npl_latent = np.zeros(n_periods)
-        npl_latent[0] = mu_base
+        # Rezagos causales dentro de la ventana de transmisión [2..5] meses
+        gdp_gap_l3 = (gdp_yoy.shift(3).fillna(4.5) - 3.5).values
+        rate_l4 = d_rate.shift(4).fillna(0.0).values
+        inf_l5 = d_inf.shift(5).fillna(0.0).values
+        fx_l3 = fx_mom.shift(3).fillna(0.0).values
 
-        for t in range(1, n_periods):
-            innov = rng.normal(0, sigma_eps)
-            npl_latent[t] = mu_base + phi * (npl_latent[t - 1] - mu_base) + innov
-
-        # 2. Factor estacional mensual (Perú: Gratificaciones en Julio=7 y Diciembre=12)
-        seasonal_factors = {
-            1: 0.10,   # Cuesta de enero
-            2: 0.08,
-            3: 0.05,
-            4: 0.02,
-            5: 0.00,
-            6: -0.05,
-            7: -0.22,  # Gratificación Fiestas Patrias
-            8: -0.10,
-            9: 0.05,
-            10: 0.08,
-            11: 0.02,
-            12: -0.25  # Gratificación de Navidad
+        seasonal_effect = {
+            1: 0.14, 2: 0.04, 3: 0.03, 4: -0.02, 5: -0.01, 6: -0.04,
+            7: -0.18, 8: 0.12, 9: 0.06, 10: 0.04, 11: 0.01, 12: -0.20
         }
 
-        # 3. Quiebres estructurales documentados
-        structural_shocks = np.zeros(n_periods)
-        for i, dt in enumerate(date_range):
-            # Quiebre COVID-19 (Marzo 2020 a Diciembre 2021)
+        npl = np.zeros(n_periods)
+        npl[0] = 3.85
+
+        for t in range(1, n_periods):
+            dt = idx[t]
+            covid_adj = 0.0
             if pd.Timestamp("2020-03-01") <= dt <= pd.Timestamp("2020-07-01"):
-                # Efecto reprogramación SBS (congelamiento de cartera contable)
-                structural_shocks[i] += -0.55 * np.exp(-((dt.month - 4) ** 2) / 2.0)
-            elif pd.Timestamp("2020-08-01") <= dt <= pd.Timestamp("2021-12-01"):
-                # Cristalización de defaults post-gracia
-                months_post = (dt.year - 2020) * 12 + dt.month - 8
-                structural_shocks[i] += 1.85 * np.exp(-0.08 * months_post)
-            
-            # Quiebre Inflación + Ciclo Restrictivo BCRP (2022-2023)
-            elif pd.Timestamp("2022-06-01") <= dt <= pd.Timestamp("2023-12-01"):
-                months_tight = (dt.year - 2022) * 12 + dt.month - 6
-                structural_shocks[i] += 1.50 * (1 - np.exp(-0.15 * months_tight))
-            
-            # Recuperación y ajuste 2024
-            elif dt >= pd.Timestamp("2024-01-01"):
-                months_rec = (dt.year - 2024) * 12 + dt.month
-                structural_shocks[i] += max(0.85 - 0.04 * months_rec, 0.40)
+                covid_adj = -0.12  # Reprogramaciones masivas SBS
+            elif pd.Timestamp("2020-09-01") <= dt <= pd.Timestamp("2021-05-01"):
+                covid_adj = 0.14   # Cristalización post-gracia
 
-        # 4. Integrar componentes
-        final_npl = []
-        for i, dt in enumerate(date_range):
-            season = seasonal_factors.get(dt.month, 0.0)
-            val = npl_latent[i] + seasonal_factors[dt.month] + structural_shocks[i]
-            # Límites económicos realistas para cartera de consumo
-            val = np.clip(val, 2.50, 8.50)
-            final_npl.append(round(val, 4))
+            # Dinámica acoplada a BCRP: menor PBI, alza tasa BCRP, inflación y depreciación elevan NPL
+            macro_impulse = (
+                -0.028 * gdp_gap_l3[t]
+                + 0.135 * rate_l4[t]
+                + 0.045 * inf_l5[t]
+                + 0.024 * fx_l3[t]
+            )
+            mean_reversion = -0.035 * (npl[t - 1] - 3.90)
+            season_term = seasonal_effect.get(dt.month, 0.0)
+            noise = rng.normal(0.0, 0.045)
 
-        series = pd.Series(final_npl, index=date_range, name="npl_consumer")
+            val = npl[t - 1] + macro_impulse + mean_reversion + season_term + covid_adj + noise
+            npl[t] = float(np.clip(round(val, 4), 2.50, 8.50))
+
+        series = pd.Series(npl, index=idx, name="npl_consumer")
         series.index.name = "date"
 
         if save_csv:
             csv_path = self.raw_dir / "sbs_npl_consumer_calibrated.csv"
             series.to_frame().to_csv(csv_path)
-            logger.info(f"Serie de morosidad SBS calibrada guardada en: {csv_path}")
+            logger.info(f"Serie de morosidad SBS calibrada macroeconómicamente guardada en: {csv_path}")
 
         return series
+
+    def generate_synthetic_npl(
+        self,
+        start_date: str = "2010-01-01",
+        end_date: str = "2024-12-01",
+        seed: int = 42,
+        save_csv: bool = True,
+        macro_df: Optional[pd.DataFrame] = None
+    ) -> pd.Series:
+        """Wrapper compatible que delega al generador acoplado macroeconómicamente."""
+        if macro_df is None:
+            date_range = pd.date_range(start=start_date, end=end_date, freq="MS")
+            n = len(date_range)
+            macro_df = pd.DataFrame({
+                "gdp_index": np.linspace(115.0, 185.0, n),
+                "policy_rate": np.full(n, 4.5),
+                "inflation_12m": np.full(n, 3.0),
+                "fx_rate": np.full(n, 3.5),
+            }, index=date_range)
+        return self.generate_macro_calibrated_npl(macro_df=macro_df, seed=seed, save_csv=save_csv)
 
 
 class DataIngestionPipeline:
@@ -361,10 +388,9 @@ class DataIngestionPipeline:
             logger.info(f"Cargando serie SBS real desde Excel: {sbs_excel_path}")
             npl_series = self.sbs_loader.load_sbs_excel(sbs_excel_path)
         else:
-            logger.info("Usando generador sintético estocástico calibrado para NPL Consumo SBS...")
-            npl_series = self.sbs_loader.generate_synthetic_npl(
-                start_date=start_ts,
-                end_date=end_ts,
+            logger.info("Usando generador macro-calibrado acoplado a BCRP para NPL Consumo SBS...")
+            npl_series = self.sbs_loader.generate_macro_calibrated_npl(
+                macro_df=macro_df,
                 seed=42,
                 save_csv=True
             )

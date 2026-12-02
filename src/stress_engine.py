@@ -31,10 +31,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import joblib
 import numpy as np
 import pandas as pd
 
-from src.features import FinancialTransformations
+from src.features import CALENDAR_EXOG_COLS, FinancialTransformations, add_peruvian_calendar_dummies
 from src.models import SARIMAXModelWrapper, VARModelWrapper
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -97,14 +98,41 @@ DEFAULT_SCENARIOS = {
 class FutureExogBuilder:
     """
     Construye la matriz de diseño futura X_{T+1..T+h} garantizando el empalme
-    exacto de rezagos temporales con las observaciones históricas crudas.
+    exacto de rezagos temporales con las observaciones históricas crudas
+    usando los k* dinámicos almacenados en feature_metadata.json.
     """
 
-    def __init__(self, raw_data_path: Union[str, Path] = "data/raw/macro_npl_raw.csv"):
+    DEFAULT_LAG_MAP = {
+        "gdp_growth_yoy": 3,
+        "policy_rate_diff": 3,
+        "inflation_diff": 3,
+        "fx_depreciation_mom": 3,
+    }
+
+    def __init__(
+        self,
+        raw_data_path: Union[str, Path] = "data/raw/macro_npl_raw.csv",
+        metadata_path: Union[str, Path] = "data/processed/feature_metadata.json",
+        lag_map: Optional[Dict[str, int]] = None
+    ):
         self.raw_path = Path(raw_data_path)
         if not self.raw_path.exists():
             raise FileNotFoundError(f"Archivo de datos crudos no encontrado en {self.raw_path}")
         self.raw_df = pd.read_csv(self.raw_path, index_col="date", parse_dates=True)
+        self.metadata_path = Path(metadata_path)
+        self.lag_map = lag_map or self._load_lag_map()
+
+    def _load_lag_map(self) -> Dict[str, int]:
+        if self.metadata_path.exists():
+            try:
+                with open(self.metadata_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                selected = meta.get("selected_lags", {})
+                if selected:
+                    return {col: int(info["optimal_lag"]) for col, info in selected.items()}
+            except Exception as exc:
+                logger.warning(f"No se pudo leer lag_map desde {self.metadata_path}: {exc}")
+        return dict(self.DEFAULT_LAG_MAP)
 
     def build_scenario_paths(
         self,
@@ -121,7 +149,6 @@ class FutureExogBuilder:
         last_date = self.raw_df.index[-1]
         future_dates = pd.date_range(start=last_date + pd.DateOffset(months=1), periods=horizon, freq="MS")
 
-        last_gdp_idx = self.raw_df["gdp_index"].iloc[-1]
         last_gdp_growth = FinancialTransformations.log_diff_yoy(self.raw_df["gdp_index"], s=12).dropna().iloc[-1]
         last_rate = self.raw_df["policy_rate"].iloc[-1]
         last_inf = self.raw_df["inflation_12m"].iloc[-1]
@@ -159,42 +186,39 @@ class FutureExogBuilder:
     def build_lagged_feature_matrix(
         self,
         scenario: MacroScenario,
-        horizon: int = 12
+        horizon: int = 12,
+        lag_map: Optional[Dict[str, int]] = None,
+        selected_features: Optional[List[str]] = None
     ) -> pd.DataFrame:
         """
         Empalma la historia reciente con la trayectoria futura proyectada y genera
-        las 4 columnas rezagadas exactas que requiere el modelo:
-        - gdp_growth_yoy_lag3
-        - policy_rate_diff_lag8
-        - inflation_diff_lag9
-        - fx_depreciation_mom_lag12
+        dinámicamente las columnas rezagadas exactas X_{t-k*} que requiere el modelo.
         """
-        # Calcular variables transformadas sobre la historia completa
         hist_df = pd.DataFrame(index=self.raw_df.index)
         hist_df["gdp_growth_yoy"] = FinancialTransformations.log_diff_yoy(self.raw_df["gdp_index"], s=12)
         hist_df["policy_rate_diff"] = self.raw_df["policy_rate"].diff()
         hist_df["inflation_diff"] = self.raw_df["inflation_12m"].diff()
         hist_df["fx_depreciation_mom"] = FinancialTransformations.log_diff_mom(self.raw_df["fx_rate"])
 
-        # Generar futuro proyectado
         fut_df = self.build_scenario_paths(scenario, horizon=horizon)
+        base_cols = ["gdp_growth_yoy", "policy_rate_diff", "inflation_diff", "fx_depreciation_mom"]
+        spliced_df = pd.concat([hist_df[base_cols], fut_df[base_cols]])
 
-        # Concatenar historia y futuro en una serie continua
-        spliced_df = pd.concat([
-            hist_df[["gdp_growth_yoy", "policy_rate_diff", "inflation_diff", "fx_depreciation_mom"]],
-            fut_df[["gdp_growth_yoy", "policy_rate_diff", "inflation_diff", "fx_depreciation_mom"]]
-        ])
-
-        # Extraer los rezagos exactos
+        active_lag_map = lag_map or self.lag_map
         lagged_spliced = pd.DataFrame(index=spliced_df.index)
-        lagged_spliced["gdp_growth_yoy_lag3"] = spliced_df["gdp_growth_yoy"].shift(3)
-        lagged_spliced["policy_rate_diff_lag8"] = spliced_df["policy_rate_diff"].shift(8)
-        lagged_spliced["inflation_diff_lag9"] = spliced_df["inflation_diff"].shift(9)
-        lagged_spliced["fx_depreciation_mom_lag12"] = spliced_df["fx_depreciation_mom"].shift(12)
+        for col, k in active_lag_map.items():
+            if col in spliced_df.columns:
+                lagged_spliced[f"{col}_lag{int(k)}"] = spliced_df[col].shift(int(k))
 
-        # Filtrar únicamente el horizonte futuro proyectado
         future_dates = fut_df.index
-        future_X = lagged_spliced.loc[future_dates].copy()
+        future_X = add_peruvian_calendar_dummies(lagged_spliced.loc[future_dates].copy())
+        if selected_features:
+            for feat in selected_features:
+                if feat not in future_X.columns and "_lag" in feat:
+                    base_name, lag_str = feat.rsplit("_lag", 1)
+                    if base_name in spliced_df.columns and lag_str.isdigit():
+                        future_X[feat] = spliced_df[base_name].shift(int(lag_str)).loc[future_dates]
+            future_X = future_X[[c for c in selected_features if c in future_X.columns]]
         return future_X
 
 
@@ -207,6 +231,8 @@ class CreditLossImpact:
     scenario_name: str
     portfolio_size_mm: float
     lgd_pct: float
+    rwa_density_pct: float
+    current_cet1_ratio_pct: float
     initial_npl_pct: float
     projected_npl_month12_pct: float
     peak_npl_pct: float
@@ -216,12 +242,13 @@ class CreditLossImpact:
     total_provisions_stressed_mm: float
     provision_coverage_delta_pct: float
     capital_cet1_impact_bps: float
+    post_stress_cet1_ratio_pct: float
 
 
 class BalanceSheetImpactEngine:
     """
     Calculadora regulatoria de Pérdida Crediticia Esperada (Expected Credit Loss - IFRS 9 / NIIF 9):
-    Traduce el incremento proyectado de morosidad (NPL) a provisiones contables y absorción de capital.
+    Traduce el incremento proyectado de morosidad (NPL) a provisiones contables y absorción de capital CET1.
     """
 
     @staticmethod
@@ -231,42 +258,40 @@ class BalanceSheetImpactEngine:
         initial_npl_pct: float,
         portfolio_size_mm: float = 5000.0,
         lgd_pct: float = 75.0,
+        rwa_density_pct: float = 100.0,
         current_cet1_ratio_pct: float = 12.5
     ) -> CreditLossImpact:
         """
-        Calcula el impacto en balance para una trayectoria proyectada de NPL.
-
-        Fórmulas:
+        Calcula el impacto en balance para una trayectoria proyectada de NPL:
         - Delta NPL (bps) = (NPL_12 - NPL_0) * 100
-        - Delta Exposición en Default (S/ MM) = Portafolio * (NPL_12 - NPL_0) / 100
-        - Provisiones Adicionales (S/ MM) = Delta Exposición en Default * (LGD / 100)
-        - Provisiones Totales Estresadas = Portafolio * (NPL_12 / 100) * (LGD / 100)
-        - Impacto en Ratio de Capital CET1 = (Provisiones Adicionales / RWA_Cartera) * 100
+        - Delta Exposición Default (S/ MM) = Portafolio * (NPL_12 - NPL_0) / 100
+        - Provisiones Adicionales (S/ MM) = Delta Exposición Default * (LGD / 100)
+        - RWA Consumo = Portafolio * (RWA_Density / 100)
+        - CET1 Impact (bps) = -(Provisiones Adicionales / RWA_Consumo) * 10_000
+        - Post-Stress CET1 (%) = CET1_Actual + (CET1_Impact_bps / 100)
         """
         proj_npl_12 = float(npl_trajectory.iloc[-1])
         peak_npl = float(npl_trajectory.max())
-        
+
         delta_npl_pct = proj_npl_12 - initial_npl_pct
         delta_npl_bps = delta_npl_pct * 100.0
 
-        # Exposición en default adicional
         delta_defaulted_mm = portfolio_size_mm * (delta_npl_pct / 100.0)
-
-        # Provisiones requeridas bajo NIIF 9 (Stage 3 + Stage 2 SICR)
         lgd_factor = lgd_pct / 100.0
         add_provisions_mm = delta_defaulted_mm * lgd_factor
         total_provisions_mm = portfolio_size_mm * (proj_npl_12 / 100.0) * lgd_factor
 
-        # Ponderación de riesgo de consumo estándar Basilea III (RWA = 100% de exposición)
-        rwa_consumer_mm = portfolio_size_mm * 1.0
-        # Impacto en ratio CET1 (en puntos básicos de capital regulatorio)
-        cet1_hit_pct = (add_provisions_mm / rwa_consumer_mm) * 100.0
-        cet1_hit_bps = cet1_hit_pct * 100.0
+        rwa_consumer_mm = max(portfolio_size_mm * (rwa_density_pct / 100.0), 1e-6)
+        cet1_impact_pct = -(add_provisions_mm / rwa_consumer_mm) * 100.0
+        cet1_impact_bps = cet1_impact_pct * 100.0
+        post_stress_cet1_pct = current_cet1_ratio_pct + (cet1_impact_bps / 100.0)
 
         return CreditLossImpact(
             scenario_name=scenario_name,
-            portfolio_size_mm=portfolio_size_mm,
-            lgd_pct=lgd_pct,
+            portfolio_size_mm=round(portfolio_size_mm, 2),
+            lgd_pct=round(lgd_pct, 2),
+            rwa_density_pct=round(rwa_density_pct, 2),
+            current_cet1_ratio_pct=round(current_cet1_ratio_pct, 2),
             initial_npl_pct=round(initial_npl_pct, 4),
             projected_npl_month12_pct=round(proj_npl_12, 4),
             peak_npl_pct=round(peak_npl, 4),
@@ -275,7 +300,8 @@ class BalanceSheetImpactEngine:
             additional_provisions_required_mm=round(add_provisions_mm, 2),
             total_provisions_stressed_mm=round(total_provisions_mm, 2),
             provision_coverage_delta_pct=round(delta_npl_pct * lgd_factor, 4),
-            capital_cet1_impact_bps=round(cet1_hit_bps, 2)
+            capital_cet1_impact_bps=round(cet1_impact_bps, 2),
+            post_stress_cet1_ratio_pct=round(post_stress_cet1_pct, 4),
         )
 
 
@@ -287,25 +313,46 @@ class StressTester:
     """
     Motor integral de simulación macroeconómica y proyección de estrés bancario.
     Ejecuta proyecciones de morosidad mensual con SARIMAX/VAR para los escenarios
-    Base, Moderado y Severo, cuantificando el impacto integral de balance.
+    Base, Moderado y Severo, cuantificando el impacto integral de balance y Basilea III.
     """
 
     def __init__(
         self,
         processed_data_path: Union[str, Path] = "data/processed/macro_npl_processed.csv",
-        raw_data_path: Union[str, Path] = "data/raw/macro_npl_raw.csv"
+        raw_data_path: Union[str, Path] = "data/raw/macro_npl_raw.csv",
+        stationary_data_path: Union[str, Path] = "data/processed/macro_npl_stationary.csv",
+        metadata_path: Union[str, Path] = "data/processed/feature_metadata.json",
+        bundle_path: Union[str, Path] = "models/stress_models_bundle.joblib",
+        use_cache: bool = False
     ):
         self.processed_path = Path(processed_data_path)
         self.raw_path = Path(raw_data_path)
-        
-        self.exog_builder = FutureExogBuilder(raw_data_path=self.raw_path)
+        self.stationary_path = Path(stationary_data_path)
+        self.metadata_path = Path(metadata_path)
+        self.bundle_path = Path(bundle_path)
+
+        self.exog_builder = FutureExogBuilder(
+            raw_data_path=self.raw_path,
+            metadata_path=self.metadata_path
+        )
         self.sarimax_model: Optional[SARIMAXModelWrapper] = None
         self.var_model: Optional[VARModelWrapper] = None
-        
-        self._load_and_fit_models()
+
+        if use_cache and self.bundle_path.exists():
+            self._load_cached_bundle()
+        else:
+            self._load_and_fit_models()
+
+    def _load_cached_bundle(self) -> None:
+        bundle = joblib.load(self.bundle_path)
+        self.sarimax_model = bundle["sarimax_model"]
+        self.var_model = bundle["var_model"]
+        if bundle.get("lag_map"):
+            self.exog_builder.lag_map = bundle["lag_map"]
+        logger.info(f"Modelos cargados desde caché serializada: {self.bundle_path}")
 
     def _load_and_fit_models(self) -> None:
-        """Carga datos procesados y entrena los modelos base."""
+        """Carga datos procesados, ajusta SARIMAX (trend='c') y VAR contemporáneo, y persiste joblib."""
         if not self.processed_path.exists():
             raise FileNotFoundError(f"Archivo de datos procesados no encontrado en {self.processed_path}")
 
@@ -314,51 +361,68 @@ class StressTester:
         exog_cols = [c for c in df.columns if c not in ["npl_diff", "npl_level"]]
         exog = df[exog_cols]
 
-        logger.info("Entrenando modelo SARIMAX calibrado para Stress Engine...")
-        self.sarimax_model = SARIMAXModelWrapper(order=(1, 0, 1), seasonal_order=(1, 0, 0, 12))
+        logger.info("Entrenando modelo SARIMAX calibrado (trend='c' + estacionalidad determinística) para Stress Engine...")
+        self.sarimax_model = SARIMAXModelWrapper(order=(1, 0, 1), seasonal_order=(0, 0, 0, 12), trend="c")
         self.sarimax_model.fit(target, exog=exog)
 
-        logger.info("Entrenando modelo VAR complementario...")
-        var_data = df[["gdp_growth_yoy_lag3", "policy_rate_diff_lag8", "inflation_diff_lag9", "fx_depreciation_mom_lag12", "npl_diff"]]
-        self.var_model = VARModelWrapper(target_col="npl_diff", maxlags=3)
+        logger.info("Entrenando modelo VAR contemporáneo complementario (maxlags=4)...")
+        if self.stationary_path.exists():
+            df_stat = pd.read_csv(self.stationary_path, index_col="date", parse_dates=True)
+            var_cols = ["npl_diff"] + [
+                c for c in ["gdp_growth_yoy", "policy_rate_diff", "inflation_diff", "fx_depreciation_mom"]
+                if c in df_stat.columns
+            ]
+            var_data = df_stat[var_cols].dropna()
+        else:
+            var_data = df[["npl_diff"] + exog_cols].dropna()
+
+        self.var_model = VARModelWrapper(target_col="npl_diff", maxlags=4)
         self.var_model.fit(var_data, ic="aic")
+
+        # Guardar artefacto serializado para inferencia rápida en Dashboard/API
+        self.bundle_path.parent.mkdir(parents=True, exist_ok=True)
+        joblib.dump(
+            {
+                "sarimax_model": self.sarimax_model,
+                "var_model": self.var_model,
+                "lag_map": self.exog_builder.lag_map,
+                "exog_feature_names": self.sarimax_model.feature_names,
+                "raw_last_date": str(self.exog_builder.raw_df.index[-1].date()),
+                "initial_npl": float(self.exog_builder.raw_df["npl_consumer"].iloc[-1]),
+            },
+            self.bundle_path,
+        )
+        logger.info(f"Bundle de modelos serializado en: {self.bundle_path}")
 
     def run_simulation(
         self,
         scenario: MacroScenario,
         horizon: int = 12,
         portfolio_size_mm: float = 5000.0,
-        lgd_pct: float = 75.0
+        lgd_pct: float = 75.0,
+        rwa_density_pct: float = 100.0,
+        current_cet1_ratio_pct: float = 12.5
     ) -> Tuple[pd.DataFrame, CreditLossImpact]:
         """
         Ejecuta la simulación para un escenario macroeconómico específico.
-
-        Returns:
-            trajectory_df: DataFrame con las sendas proyectadas de morosidad (media, ci_lower, ci_upper).
-            impact: Objeto CreditLossImpact con la cuantificación de provisiones y capital.
         """
-        # 1. Construir matriz futura con rezagos correctos
-        future_X = self.exog_builder.build_lagged_feature_matrix(scenario, horizon=horizon)
+        selected_feats = self.sarimax_model.feature_names if self.sarimax_model else None
+        future_X = self.exog_builder.build_lagged_feature_matrix(
+            scenario, horizon=horizon, selected_features=selected_feats
+        )
 
-        # 2. Pronóstico con SARIMAX
         pred_res = self.sarimax_model.predict(steps=horizon, exog_future=future_X, alpha=0.05)
         diff_pred = pred_res["pred_mean"]
         diff_lower = pred_res["ci_lower"]
         diff_upper = pred_res["ci_upper"]
 
-        # 3. Reconstruir senda en nivel de Morosidad NPL_t
         initial_npl = float(self.exog_builder.raw_df["npl_consumer"].iloc[-1])
-        
-        # Acumulación de diferencias: NPL_t = NPL_0 + sum(Delta NPL)
         cum_diff = diff_pred.cumsum()
         proj_level = initial_npl + cum_diff
 
-        # Acumulación de varianza para bandas de confianza del nivel
-        # Var(NPL_t) crece con el horizonte sqrt(h)
-        step_indices = np.arange(1, horizon + 1)
         sigma_step = (diff_upper.values - diff_lower.values) / (2 * 1.96)
         cum_std = np.sqrt(np.cumsum(sigma_step ** 2))
-        
+
         ci_lower_level = np.clip(proj_level.values - 1.96 * cum_std, 1.0, 20.0)
         ci_upper_level = np.clip(proj_level.values + 1.96 * cum_std, 1.0, 25.0)
 
@@ -369,13 +433,14 @@ class StressTester:
             "npl_ci_upper": ci_upper_level
         }, index=future_X.index)
 
-        # 4. Cuantificación de impacto en Balance y Pérdida Esperada (NIIF 9)
         impact = BalanceSheetImpactEngine.calculate_impact(
             scenario_name=scenario.name,
             npl_trajectory=trajectory_df["npl_projected"],
             initial_npl_pct=initial_npl,
             portfolio_size_mm=portfolio_size_mm,
-            lgd_pct=lgd_pct
+            lgd_pct=lgd_pct,
+            rwa_density_pct=rwa_density_pct,
+            current_cet1_ratio_pct=current_cet1_ratio_pct,
         )
 
         return trajectory_df, impact
@@ -386,6 +451,8 @@ class StressTester:
         horizon: int = 12,
         portfolio_size_mm: float = 5000.0,
         lgd_pct: float = 75.0,
+        rwa_density_pct: float = 100.0,
+        current_cet1_ratio_pct: float = 12.5,
         save_results: bool = True
     ) -> Dict[str, Any]:
         """
@@ -406,16 +473,18 @@ class StressTester:
                 scenario=sc,
                 horizon=horizon,
                 portfolio_size_mm=portfolio_size_mm,
-                lgd_pct=lgd_pct
+                lgd_pct=lgd_pct,
+                rwa_density_pct=rwa_density_pct,
+                current_cet1_ratio_pct=current_cet1_ratio_pct,
             )
             all_trajectories[key] = traj
-            all_impacts.append(impact.to_dict() if hasattr(impact, "to_dict") else asdict(impact))
-            logger.info(f"Escenario '{sc.name}': NPL proyectado mes 12 = {impact.projected_npl_month12_pct:.2f}% (Delta: {impact.delta_npl_bps:+.0f} bps, Provisiones adicionales: S/ {impact.additional_provisions_required_mm:.2f} MM)")
+            all_impacts.append(asdict(impact))
+            logger.info(
+                f"Escenario '{sc.name}': NPL proyectado mes 12 = {impact.projected_npl_month12_pct:.2f}% "
+                f"(Delta: {impact.delta_npl_bps:+.0f} bps, Provisiones adicionales: S/ {impact.additional_provisions_required_mm:.2f} MM, "
+                f"CET1 Post-Stress: {impact.post_stress_cet1_ratio_pct:.2f}%)"
+            )
 
-        # Consolidar tabla comparativa ejecutiva
-        impact_df = pd.DataFrame(all_impacts)
-
-        # Consolidar trayectorias para fan chart
         combined_traj_dict = {}
         for key, df_traj in all_trajectories.items():
             combined_traj_dict[f"{key}_npl"] = df_traj["npl_projected"]
@@ -424,18 +493,22 @@ class StressTester:
 
         multi_traj_df = pd.DataFrame(combined_traj_dict)
 
-        # Formatear llaves de fecha a strings ISO (YYYY-MM-DD) para compatibilidad JSON pura
         formatted_trajectories = {
             str(ts.date()): {col: round(float(val), 4) for col, val in row.items()}
             for ts, row in multi_traj_df.to_dict(orient="index").items()
         }
 
+        coef_table = self.sarimax_model.get_coefficients_table() if self.sarimax_model else pd.DataFrame()
         results_bundle = {
             "initial_date": str(self.exog_builder.raw_df.index[-1].date()),
             "initial_npl_pct": float(self.exog_builder.raw_df["npl_consumer"].iloc[-1]),
             "portfolio_size_mm": portfolio_size_mm,
             "lgd_pct": lgd_pct,
+            "rwa_density_pct": rwa_density_pct,
+            "current_cet1_ratio_pct": current_cet1_ratio_pct,
             "horizon_months": horizon,
+            "selected_lags": self.exog_builder.lag_map,
+            "sarimax_coefficients": coef_table.reset_index().rename(columns={"index": "term"}).to_dict(orient="records"),
             "impact_summary": all_impacts,
             "trajectories": formatted_trajectories
         }
@@ -443,25 +516,28 @@ class StressTester:
         if save_results:
             out_dir = Path("data/processed")
             out_dir.mkdir(parents=True, exist_ok=True)
-            
             multi_traj_df.to_csv(out_dir / "stress_projections.csv")
             with open(out_dir / "stress_simulation_results.json", "w", encoding="utf-8") as f:
                 json.dump(results_bundle, f, ensure_ascii=False, indent=2)
-            logger.info(f"Resultados de Stress Testing exportados a data/processed/stress_projections.csv y stress_simulation_results.json")
+            logger.info("Resultados exportados a data/processed/stress_projections.csv y stress_simulation_results.json")
 
         return results_bundle
 
 
 if __name__ == "__main__":
     tester = StressTester()
-    bundle = tester.run_all_scenarios(portfolio_size_mm=5000.0, lgd_pct=75.0)
+    bundle = tester.run_all_scenarios(
+        portfolio_size_mm=5000.0,
+        lgd_pct=75.0,
+        rwa_density_pct=100.0,
+        current_cet1_ratio_pct=12.5
+    )
 
-    print("\n" + "=" * 70)
-    print("RESUMEN EJECUTIVO DE STRESS TESTING (NIIF 9 / ECL):")
+    print("\n" + "=" * 75)
+    print("RESUMEN EJECUTIVO DE STRESS TESTING (NIIF 9 / BASILEA III):")
     summary_df = pd.DataFrame(bundle["impact_summary"])
     cols_show = [
         "scenario_name", "projected_npl_month12_pct", "delta_npl_bps",
-        "additional_provisions_required_mm", "total_provisions_stressed_mm",
-        "capital_cet1_impact_bps"
+        "additional_provisions_required_mm", "capital_cet1_impact_bps", "post_stress_cet1_ratio_pct"
     ]
     print(summary_df[cols_show].to_string(index=False))

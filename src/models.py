@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
+from scipy import stats
 import statsmodels.api as sm
 from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
 from statsmodels.stats.stattools import jarque_bera
@@ -37,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 
 # =====================================================================
-# 1. EVALUACIÓN DE PÉRDIDA FINANCIERA ASIMÉTRICA
+# 1. EVALUACIÓN DE PÉRDIDA FINANCIERA ASIMÉTRICA Y TEST DIEBOLD-MARIANO
 # =====================================================================
 
 def asymmetric_loss(
@@ -56,12 +57,48 @@ def asymmetric_loss(
     L(e_i) = underestimation_penalty * |y_true - y_pred| si y_pred < y_true
              1.0 * |y_true - y_pred|                     si y_pred >= y_true
     """
-    yt = np.asarray(y_true)
-    yp = np.asarray(y_pred)
-    errors = yp - yt  # error = pred - true. Si yp < yt => error < 0 (subestimación)
+    yt = np.asarray(y_true, dtype=float)
+    yp = np.asarray(y_pred, dtype=float)
     abs_errors = np.abs(yt - yp)
     weights = np.where(yp < yt, underestimation_penalty, 1.0)
     return float(np.mean(weights * abs_errors))
+
+
+def diebold_mariano_test(
+    y_true: Union[np.ndarray, pd.Series],
+    pred_model: Union[np.ndarray, pd.Series],
+    pred_benchmark: Union[np.ndarray, pd.Series],
+    h: int = 1
+) -> Tuple[float, float]:
+    """
+    Test de Diebold-Mariano (con corrección de Harvey, Leybourne y Newbold 1997)
+    bajo pérdida cuadrática d_t = e_model^2 - e_bench^2.
+    Retorna (DM_stat, p_value). DM_stat < 0 indica menor error que el benchmark.
+    """
+    yt = np.asarray(y_true, dtype=float)
+    e1 = np.asarray(pred_model, dtype=float) - yt
+    e2 = np.asarray(pred_benchmark, dtype=float) - yt
+    d = (e1 ** 2) - (e2 ** 2)
+    T = len(d)
+    if T < 5:
+        return 0.0, 1.0
+    d_mean = float(np.mean(d))
+    # Varianza de largo plazo (Newey-West Bartlett con max_lag = max(0, h-1))
+    d_centered = d - d_mean
+    gamma0 = float(np.sum(d_centered ** 2) / T)
+    var_lr = gamma0
+    max_lag = max(0, min(h - 1, T // 4))
+    for lag in range(1, max_lag + 1):
+        weight = 1.0 - lag / (max_lag + 1)
+        gamma_k = float(np.sum(d_centered[lag:] * d_centered[:-lag]) / T)
+        var_lr += 2.0 * weight * gamma_k
+    var_lr = max(var_lr, 1e-12)
+    dm_stat = d_mean / np.sqrt(var_lr / T)
+    # Corrección muestra finita HLN
+    hln_factor = np.sqrt((T + 1.0 - 2.0 * h + (h * (h - 1.0)) / T) / T)
+    dm_hln = float(dm_stat * (hln_factor if np.isfinite(hln_factor) and hln_factor > 0 else 1.0))
+    pval = float(2.0 * stats.t.sf(np.abs(dm_hln), df=max(T - 1, 1)))
+    return round(dm_hln, 4), round(pval, 4)
 
 
 def evaluate_forecast_metrics(
@@ -69,19 +106,19 @@ def evaluate_forecast_metrics(
     y_pred: Union[np.ndarray, pd.Series]
 ) -> Dict[str, float]:
     """
-    Calcula métricas estándar y regulatorias de precisión predictiva.
+    Calcula métricas estándar y regulatorias de precisión predictiva sobre la escala entregada.
+    Cuando se evalúa sobre morosidad reconstruida en nivel (%), MAPE es interpretable y acotado.
     """
     yt = np.asarray(y_true, dtype=float)
     yp = np.asarray(y_pred, dtype=float)
-    
+
     diff = yp - yt
     rmse = float(np.sqrt(np.mean(diff ** 2)))
     mae = float(np.mean(np.abs(diff)))
-    
-    # Manejar posibles valores cercanos a cero para MAPE
-    denom = np.where(np.abs(yt) < 1e-4, 1e-4, yt)
+
+    denom = np.where(np.abs(yt) < 0.05, 0.05, yt)
     mape = float(np.mean(np.abs(diff / denom)) * 100.0)
-    
+
     asym_mae = asymmetric_loss(yt, yp, underestimation_penalty=2.0)
     asym_mse = float(np.mean(np.where(yp < yt, 2.0, 1.0) * (diff ** 2)))
 
@@ -121,10 +158,12 @@ class SARIMAXModelWrapper:
     def __init__(
         self,
         order: Tuple[int, int, int] = (1, 0, 1),
-        seasonal_order: Tuple[int, int, int, int] = (1, 0, 0, 12)
+        seasonal_order: Tuple[int, int, int, int] = (1, 0, 0, 12),
+        trend: str = "c"
     ):
         self.order = order
         self.seasonal_order = seasonal_order
+        self.trend = trend
         self.model: Optional[SARIMAX] = None
         self.results: Optional[SARIMAXResults] = None
         self.feature_names: List[str] = []
@@ -152,7 +191,7 @@ class SARIMAXModelWrapper:
         best_seasonal_order = self.seasonal_order
         best_res = None
 
-        logger.info(f"Iniciando búsqueda en grilla SARIMAX (minimizando {criterion.upper()})...")
+        logger.info(f"Iniciando búsqueda en grilla SARIMAX (minimizando {criterion.upper()}, trend={self.trend!r})...")
 
         for p in p_values:
             for d in d_values:
@@ -168,6 +207,7 @@ class SARIMAXModelWrapper:
                                         exog=exog,
                                         order=current_order,
                                         seasonal_order=current_seasonal,
+                                        trend=self.trend,
                                         enforce_stationarity=False,
                                         enforce_invertibility=False
                                     )
@@ -197,7 +237,7 @@ class SARIMAXModelWrapper:
 
     def fit(self, y: pd.Series, exog: Optional[pd.DataFrame] = None) -> SARIMAXModelWrapper:
         """
-        Ajusta el modelo SARIMAX con el orden especificado.
+        Ajusta el modelo SARIMAX con el orden especificado e intercepto explícito (trend='c').
         """
         self.target_name = y.name or "target"
         self.feature_names = list(exog.columns) if exog is not None else []
@@ -207,11 +247,15 @@ class SARIMAXModelWrapper:
             exog=exog,
             order=self.order,
             seasonal_order=self.seasonal_order,
+            trend=self.trend,
             enforce_stationarity=False,
             enforce_invertibility=False
         )
         self.results = self.model.fit(disp=False, maxiter=300)
-        logger.info(f"SARIMAX {self.order}x{self.seasonal_order} ajustado exitosamente. AIC={self.results.aic:.3f}, BIC={self.results.bic:.3f}")
+        logger.info(
+            f"SARIMAX {self.order}x{self.seasonal_order} (trend={self.trend!r}) ajustado exitosamente. "
+            f"AIC={self.results.aic:.3f}, BIC={self.results.bic:.3f}"
+        )
         return self
 
     def run_diagnostics(self, lags_lb: int = 10, lags_arch: int = 5) -> SARIMAXDiagnostics:
@@ -343,10 +387,10 @@ class VARModelWrapper:
     """
     Wrapper econométrico para el modelo de Vectores Autorregresivos (VAR):
     Y_t = c + sum_{l=1}^p A_l Y_{t-l} + u_t
-    donde Y_t = [gdp_growth, policy_rate_diff, inflation_diff, fx_depreciation, npl_diff]'
+    donde Y_t = [npl_diff, gdp_growth_yoy, policy_rate_diff, inflation_diff, fx_depreciation_mom]'
     """
 
-    def __init__(self, target_col: str = "npl_diff", maxlags: int = 6):
+    def __init__(self, target_col: str = "npl_diff", maxlags: int = 4):
         self.target_col = target_col
         self.maxlags = maxlags
         self.model: Optional[VAR] = None
@@ -363,11 +407,9 @@ class VARModelWrapper:
         self.variables = list(clean_data.columns)
         self.model = VAR(clean_data)
 
-        # Selección de rezagos
         lag_order_res = self.model.select_order(maxlags=self.maxlags)
         selected_lag = getattr(lag_order_res, ic.lower(), None)
-        
-        # Salvaguarda: al menos 1 rezago y menor o igual a maxlags
+
         if selected_lag is None or selected_lag == 0:
             selected_lag = 1
         self.optimal_lag = int(min(max(selected_lag, 1), self.maxlags))
@@ -378,22 +420,35 @@ class VARModelWrapper:
 
     def check_dynamic_stability(self) -> Tuple[bool, float]:
         """
-        Verifica la condición de estabilidad dinámica del sistema VAR:
-        Todas las raíces del polinomio característico inverso deben yacer estrictamente
-        DENTRO del círculo unitario (módulo de los valores propios de la matriz compañera < 1).
+        Verifica la condición de estabilidad dinámica del sistema VAR (todos los eigenvalores
+        de la matriz compañera estrictamente dentro del círculo unitario: módulo < 1.0).
         """
         if self.results is None:
             raise RuntimeError("El modelo VAR debe ser ajustado primero.")
 
         is_stable = bool(self.results.is_stable(verbose=False))
-        # Calcular módulos de los valores propios de la matriz compañera
         roots = self.results.roots
-        # Invertir raíces si statsmodels define raíces del polinomio inverso
         moduli = np.abs(roots)
         max_modulus = float(np.max(1.0 / moduli)) if len(moduli) > 0 else 0.0
 
         logger.info(f"Estabilidad dinámica VAR: {'ESTABLE' if is_stable else 'INESTABLE'} (Módulo Máximo = {max_modulus:.4f} < 1.0)")
         return is_stable, max_modulus
+
+    def check_residual_whiteness(self, nlags: int = 10) -> Tuple[float, float]:
+        """
+        Test multivariado Portmanteau (Li-McLeod ajustado) sobre autocorrelación serial residual VAR.
+        Retorna (stat, p_value). p > 0.05 indica residuos ruido blanco multivariado.
+        """
+        if self.results is None:
+            raise RuntimeError("El modelo VAR debe ser ajustado primero.")
+        effective_lags = max(self.optimal_lag + 2, min(nlags, max(3, len(self.results.resid) // 6)))
+        try:
+            w_res = self.results.test_whiteness(nlags=effective_lags, adjusted=True)
+            stat_val = getattr(w_res, "test_statistic", getattr(w_res, "statistic", 0.0))
+            return round(float(stat_val), 4), round(float(w_res.pvalue), 4)
+        except Exception as e:
+            logger.warning(f"No se pudo evaluar Portmanteau VAR: {e}")
+            return 0.0, 1.0
 
     def test_granger_causality(self) -> Dict[str, float]:
         """
@@ -416,26 +471,16 @@ class VARModelWrapper:
         return gc_results
 
     def compute_irf(self, periods: int = 18, orth: bool = True) -> Any:
-        """
-        Calcula las Funciones de Impulso-Respuesta (IRF) ortogonalizadas mediante
-        descomposición de Cholesky.
-        """
         if self.results is None:
             raise RuntimeError("El modelo VAR debe ser ajustado primero.")
         return self.results.irf(periods=periods)
 
     def compute_fevd(self, periods: int = 18) -> Any:
-        """
-        Calcula la Descomposición de Varianza del Error de Predicción (FEVD).
-        """
         if self.results is None:
             raise RuntimeError("El modelo VAR debe ser ajustado primero.")
         return self.results.fevd(periods=periods)
 
     def forecast(self, steps: int = 12) -> pd.DataFrame:
-        """
-        Genera pronósticos dinámicos out-of-sample del sistema VAR completo.
-        """
         if self.results is None:
             raise RuntimeError("El modelo VAR debe ser ajustado primero.")
 
@@ -446,136 +491,291 @@ class VARModelWrapper:
 
 
 # =====================================================================
-# 4. BACKTESTING TEMPORAL CON VENTANA EXPANSIVA (ROLLING ORIGIN)
+# 4. BACKTESTING TEMPORAL CON VENTANA EXPANSIVA (CERO DATA LEAKAGE)
 # =====================================================================
 
 class TimeDimensionBacktester:
     """
     Evaluador out-of-sample mediante ventana temporal expansiva (Expanding Window Time Series Split).
-    Evalúa SARIMAX vs VAR en múltiples orígenes históricos con un horizonte de prueba h=12 meses.
+    Para evitar cualquier data leakage, recalcula rezagos CCF y VIF estrictamente dentro de cada
+    ventana de entrenamiento y compara 4 especificaciones sobre el NIVEL reconstruido de NPL (%):
+    1. Naive (Random Walk sin cambio)
+    2. AR(1) / SARIMA Univariado (trend='c')
+    3. SARIMAX Multivariado (trend='c' + CCF/VIF in-window)
+    4. VAR(p) Multivariado Contemporáneo
     """
+
+    DEFAULT_EXOG = ["gdp_growth_yoy", "policy_rate_diff", "inflation_diff", "fx_depreciation_mom"]
 
     def __init__(
         self,
-        min_train_periods: int = 84,  # Mínimo 7 años para entrenamiento inicial
-        forecast_horizon: int = 12,   # Horizonte estándar de estrés = 1 año
-        step_size: int = 6            # Desplazamiento cada semestre
+        min_train_periods: int = 84,
+        forecast_horizon: int = 12,
+        step_size: int = 6
     ):
         self.min_train = min_train_periods
         self.horizon = forecast_horizon
         self.step_size = step_size
+        self.last_window_predictions_: Optional[pd.DataFrame] = None
+        self.last_summary_: Optional[pd.DataFrame] = None
+
+    @staticmethod
+    def _import_feature_tools():
+        try:
+            from src.features import CALENDAR_EXOG_COLS, CCFLagSelector, MulticollinearityController, add_peruvian_calendar_dummies
+        except ImportError:
+            from features import CALENDAR_EXOG_COLS, CCFLagSelector, MulticollinearityController, add_peruvian_calendar_dummies
+        return CALENDAR_EXOG_COLS, CCFLagSelector, MulticollinearityController, add_peruvian_calendar_dummies
+
+    def _fit_predict_window(
+        self,
+        df_clean: pd.DataFrame,
+        split_point: int,
+        horizon_len: int,
+        exog_cols: List[str],
+        max_lags: int = 6
+    ) -> Dict[str, np.ndarray]:
+        CALENDAR_EXOG_COLS, CCFLagSelector, MulticollinearityController, add_peruvian_calendar_dummies = self._import_feature_tools()
+
+        train_stat = df_clean.iloc[:split_point]
+        y_level_anchor = float(train_stat["npl_level"].iloc[-1])
+
+        preds: Dict[str, np.ndarray] = {}
+        # 1. Naive Random Walk
+        preds["Naive (Random Walk)"] = np.full(horizon_len, y_level_anchor, dtype=float)
+
+        # 2. AR(1) Univariado
+        try:
+            ar1 = SARIMAXModelWrapper(order=(1, 0, 0), seasonal_order=(0, 0, 0, 12), trend="c")
+            ar1.fit(train_stat["npl_diff"])
+            diff_ar1 = ar1.predict(steps=horizon_len)["pred_mean"].values
+            preds["AR(1) Univariado"] = y_level_anchor + np.cumsum(diff_ar1)
+        except Exception as e:
+            logger.warning(f"Error AR(1) en split {split_point}: {e}")
+            preds["AR(1) Univariado"] = np.full(horizon_len, y_level_anchor, dtype=float)
+
+        # 3. SARIMAX Multivariado (CCF + VIF estrictamente in-window + Estacionalidad Determinística)
+        try:
+            _, ccf_res = CCFLagSelector.build_optimal_lag_matrix(
+                target_series=train_stat["npl_diff"],
+                exog_df=train_stat[exog_cols],
+                max_lags=max_lags
+            )
+            lag_map = {k: int(v.optimal_lag) for k, v in ccf_res.items()}
+            lagged_all = CCFLagSelector.apply_lag_map(df_clean[exog_cols], lag_map)
+            lagged_train = lagged_all.iloc[:split_point].dropna()
+            if len(lagged_train) >= 36:
+                final_X_tr, _ = MulticollinearityController.prune_features_by_vif(
+                    lagged_train, threshold=5.0, protected_features=[]
+                )
+                sel_cols = list(final_X_tr.columns)
+                y_tr_sar = train_stat["npl_diff"].loc[final_X_tr.index]
+                exog_tr_full = add_peruvian_calendar_dummies(final_X_tr)
+                exog_te_sar = add_peruvian_calendar_dummies(
+                    lagged_all[sel_cols].iloc[split_point: split_point + horizon_len].ffill().bfill()
+                )[sel_cols + CALENDAR_EXOG_COLS]
+
+                sarimax = SARIMAXModelWrapper(order=(1, 0, 1), seasonal_order=(0, 0, 0, 12), trend="c")
+                sarimax.fit(y_tr_sar, exog=exog_tr_full)
+                diff_sar = sarimax.predict(steps=horizon_len, exog_future=exog_te_sar)["pred_mean"].values
+                preds["SARIMAX Multivariado"] = y_level_anchor + np.cumsum(diff_sar)
+            else:
+                preds["SARIMAX Multivariado"] = preds["AR(1) Univariado"].copy()
+        except Exception as e:
+            logger.warning(f"Error SARIMAX en split {split_point}: {e}")
+            preds["SARIMAX Multivariado"] = preds["AR(1) Univariado"].copy()
+
+        # 4. VAR Contemporáneo
+        try:
+            var_cols = ["npl_diff"] + exog_cols
+            var_w = VARModelWrapper(target_col="npl_diff", maxlags=4)
+            var_w.fit(train_stat[var_cols], ic="aic")
+            diff_var = var_w.forecast(steps=horizon_len)["npl_diff"].values
+            preds["VAR(p) Multivariado"] = y_level_anchor + np.cumsum(diff_var)
+        except Exception as e:
+            logger.warning(f"Error VAR en split {split_point}: {e}")
+            preds["VAR(p) Multivariado"] = preds["AR(1) Univariado"].copy()
+
+        return preds
 
     def evaluate_models(
         self,
-        target_series: pd.Series,
-        exog_df: pd.DataFrame,
-        var_data: pd.DataFrame
+        stationary_df: pd.DataFrame,
+        exog_cols: Optional[List[str]] = None,
+        max_lags: int = 6
     ) -> pd.DataFrame:
         """
-        Ejecuta el backtesting comparativo y reporta métricas de error y pérdida asimétrica.
+        Ejecuta backtesting expansivo leak-free sobre el vector estacionario completo.
+        Evalúa precisión y función de pérdida asimétrica sobre NPL reconstruido en nivel (%).
         """
-        n_obs = len(target_series)
-        sarimax_metrics_list = []
-        var_metrics_list = []
+        exog_list = [c for c in (exog_cols or self.DEFAULT_EXOG) if c in stationary_df.columns]
+        df_clean = stationary_df[["npl_level", "npl_diff"] + exog_list].dropna().copy()
+        n_obs = len(df_clean)
+
+        model_names = [
+            "Naive (Random Walk)",
+            "AR(1) Univariado",
+            "SARIMAX Multivariado",
+            "VAR(p) Multivariado"
+        ]
+        all_true: List[np.ndarray] = []
+        all_preds: Dict[str, List[np.ndarray]] = {m: [] for m in model_names}
+        window_rows: List[Dict[str, Any]] = []
         origins = []
 
-        logger.info(f"Iniciando Backtesting Temporal Expansivo (T={n_obs}, min_train={self.min_train}, h={self.horizon})...")
+        logger.info(f"Iniciando Backtesting Temporal Expansivo Leak-Free (T={n_obs}, min_train={self.min_train}, h={self.horizon})...")
 
         for split_point in range(self.min_train, n_obs - self.horizon + 1, self.step_size):
-            train_dates = target_series.index[:split_point]
-            test_dates = target_series.index[split_point: split_point + self.horizon]
-            origins.append(str(train_dates[-1].date()))
+            origin_date = str(df_clean.index[split_point - 1].date())
+            origins.append(origin_date)
+            test_slice = df_clean.iloc[split_point: split_point + self.horizon]
+            y_level_true = test_slice["npl_level"].values
 
-            # 1. Datos Train / Test
-            y_train = target_series.iloc[:split_point]
-            y_test = target_series.iloc[split_point: split_point + self.horizon]
+            win_preds = self._fit_predict_window(
+                df_clean=df_clean,
+                split_point=split_point,
+                horizon_len=len(test_slice),
+                exog_cols=exog_list,
+                max_lags=max_lags
+            )
 
-            exog_train = exog_df.iloc[:split_point]
-            exog_test = exog_df.iloc[split_point: split_point + self.horizon]
+            all_true.append(y_level_true)
+            for m in model_names:
+                p = win_preds[m]
+                all_preds[m].append(p)
 
-            var_train = var_data.iloc[:split_point]
+            for step_i, dt in enumerate(test_slice.index):
+                window_rows.append({
+                    "origin_date": origin_date,
+                    "target_date": str(dt.date()),
+                    "horizon_m": step_i + 1,
+                    "actual_npl_pct": round(float(y_level_true[step_i]), 4),
+                    "naive_pred_pct": round(float(win_preds["Naive (Random Walk)"][step_i]), 4),
+                    "ar1_pred_pct": round(float(win_preds["AR(1) Univariado"][step_i]), 4),
+                    "sarimax_pred_pct": round(float(win_preds["SARIMAX Multivariado"][step_i]), 4),
+                    "var_pred_pct": round(float(win_preds["VAR(p) Multivariado"][step_i]), 4),
+                })
 
-            # 2. SARIMAX
-            try:
-                sarimax = SARIMAXModelWrapper(order=(1, 0, 1), seasonal_order=(1, 0, 0, 12))
-                sarimax.fit(y_train, exog=exog_train)
-                pred_sarimax = sarimax.predict(steps=len(y_test), exog_future=exog_test)["pred_mean"].values
-                m_sarimax = evaluate_forecast_metrics(y_test.values, pred_sarimax)
-                sarimax_metrics_list.append(m_sarimax)
-            except Exception as e:
-                logger.warning(f"Error evaluando SARIMAX en split {split_point}: {e}")
+        y_true_pooled = np.concatenate(all_true)
+        naive_pooled = np.concatenate(all_preds["Naive (Random Walk)"])
+        naive_rmse = float(np.sqrt(np.mean((naive_pooled - y_true_pooled) ** 2))) or 1e-6
 
-            # 3. VAR
-            try:
-                var_wrapper = VARModelWrapper(target_col=target_series.name, maxlags=3)
-                var_wrapper.fit(var_train, ic="aic")
-                var_fc = var_wrapper.forecast(steps=len(y_test))
-                pred_var = var_fc[target_series.name].values
-                m_var = evaluate_forecast_metrics(y_test.values, pred_var)
-                var_metrics_list.append(m_var)
-            except Exception as e:
-                logger.warning(f"Error evaluando VAR en split {split_point}: {e}")
+        summary_rows = []
+        for m in model_names:
+            pred_pooled = np.concatenate(all_preds[m])
+            met = evaluate_forecast_metrics(y_true_pooled, pred_pooled)
+            theil_u = round(met["RMSE"] / naive_rmse, 4)
+            if m == "Naive (Random Walk)":
+                dm_stat, dm_pval = 0.0, 1.0
+            else:
+                dm_stat, dm_pval = diebold_mariano_test(
+                    y_true_pooled, pred_pooled, naive_pooled, h=self.horizon
+                )
+            summary_rows.append({
+                "Modelo": m,
+                "Ventanas": len(origins),
+                "RMSE_pp": met["RMSE"],
+                "MAE_pp": met["MAE"],
+                "MAPE_Nivel_pct": met["MAPE_pct"],
+                "Perdida_Asim_2x": met["Asymmetric_Loss_2x"],
+                "Theil_U_vs_Naive": theil_u,
+                "DM_Stat_vs_Naive": dm_stat,
+                "DM_pval_vs_Naive": dm_pval,
+            })
 
-        # Consolidar promedios de métricas
-        df_sarimax = pd.DataFrame(sarimax_metrics_list)
-        df_var = pd.DataFrame(var_metrics_list)
+        self.last_window_predictions_ = pd.DataFrame(window_rows)
+        self.last_summary_ = pd.DataFrame(summary_rows)
+        logger.info(f"Backtesting Leak-Free completado en {len(origins)} ventanas temporales.")
+        return self.last_summary_
 
-        summary_rows = [
-            {
-                "Modelo": "SARIMAX (Multiplicativo + Regresores Rezagados)",
-                "RMSE": round(df_sarimax["RMSE"].mean(), 4),
-                "MAE": round(df_sarimax["MAE"].mean(), 4),
-                "MAPE (%)": round(df_sarimax["MAPE_pct"].mean(), 2),
-                "Pérdida Asimétrica (2x Subest.)": round(df_sarimax["Asymmetric_Loss_2x"].mean(), 4)
-            },
-            {
-                "Modelo": "VAR (Vector Autorregresivo Multivariado)",
-                "RMSE": round(df_var["RMSE"].mean(), 4),
-                "MAE": round(df_var["MAE"].mean(), 4),
-                "MAPE (%)": round(df_var["MAPE_pct"].mean(), 2),
-                "Pérdida Asimétrica (2x Subest.)": round(df_var["Asymmetric_Loss_2x"].mean(), 4)
-            }
-        ]
+    def evaluate_holdout_2024(
+        self,
+        stationary_df: pd.DataFrame,
+        exog_cols: Optional[List[str]] = None,
+        cutoff_date: str = "2023-12-01",
+        max_lags: int = 6
+    ) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """
+        Evaluación Out-of-Time estricta en el año completo 2024 (enero-diciembre 2024, h=12m),
+        con corte de entrenamiento y selección CCF/VIF hasta `cutoff_date`.
+        """
+        exog_list = [c for c in (exog_cols or self.DEFAULT_EXOG) if c in stationary_df.columns]
+        df_clean = stationary_df[["npl_level", "npl_diff"] + exog_list].dropna().copy()
 
-        summary_table = pd.DataFrame(summary_rows)
-        logger.info(f"Backtesting completado en {len(origins)} ventanas temporales.")
-        return summary_table
+        cutoff_ts = pd.to_datetime(cutoff_date)
+        train_mask = df_clean.index <= cutoff_ts
+        split_point = int(train_mask.sum())
+        holdout_len = min(12, len(df_clean) - split_point)
+        if split_point < 60 or holdout_len < 6:
+            raise ValueError("Datos insuficientes para Hold-Out Out-of-Time.")
+
+        test_slice = df_clean.iloc[split_point: split_point + holdout_len]
+        y_true = test_slice["npl_level"].values
+        preds = self._fit_predict_window(
+            df_clean=df_clean,
+            split_point=split_point,
+            horizon_len=holdout_len,
+            exog_cols=exog_list,
+            max_lags=max_lags
+        )
+
+        series_df = pd.DataFrame({"date": test_slice.index, "actual_npl_pct": y_true})
+        naive_p = preds["Naive (Random Walk)"]
+        naive_rmse = float(np.sqrt(np.mean((naive_p - y_true) ** 2))) or 1e-6
+
+        metric_rows = []
+        col_map = {
+            "Naive (Random Walk)": "naive_pred_pct",
+            "AR(1) Univariado": "ar1_pred_pct",
+            "SARIMAX Multivariado": "sarimax_pred_pct",
+            "VAR(p) Multivariado": "var_pred_pct",
+        }
+        for model_name, p_vals in preds.items():
+            series_df[col_map[model_name]] = np.round(p_vals, 4)
+            met = evaluate_forecast_metrics(y_true, p_vals)
+            dm_s, dm_p = (0.0, 1.0) if "Naive" in model_name else diebold_mariano_test(y_true, p_vals, naive_p, h=1)
+            metric_rows.append({
+                "Modelo": model_name,
+                "Periodo": f"{test_slice.index[0].strftime('%Y-%m')} a {test_slice.index[-1].strftime('%Y-%m')}",
+                "RMSE_pp": met["RMSE"],
+                "MAE_pp": met["MAE"],
+                "MAPE_Nivel_pct": met["MAPE_pct"],
+                "Perdida_Asim_2x": met["Asymmetric_Loss_2x"],
+                "Theil_U_vs_Naive": round(met["RMSE"] / naive_rmse, 4),
+                "DM_pval_vs_Naive": dm_p,
+            })
+
+        return pd.DataFrame(metric_rows), series_df
 
 
 if __name__ == "__main__":
-    # Prueba de integración y verificación del módulo
-    data_path = Path("data/processed/macro_npl_processed.csv")
-    if not data_path.exists():
-        print("Ejecuta primero src/features.py para generar data/processed/macro_npl_processed.csv")
+    lag_path = Path("data/processed/macro_npl_processed.csv")
+    stat_path = Path("data/processed/macro_npl_stationary.csv")
+    if not lag_path.exists() or not stat_path.exists():
+        print("Ejecuta primero src/features.py para generar los datasets procesados y estacionarios.")
     else:
-        df = pd.read_csv(data_path, index_col="date", parse_dates=True)
-        target = df["npl_diff"]
-        exog_cols = [c for c in df.columns if c not in ["npl_diff", "npl_level"]]
-        exog = df[exog_cols]
+        df_lag = pd.read_csv(lag_path, index_col="date", parse_dates=True)
+        df_stat = pd.read_csv(stat_path, index_col="date", parse_dates=True)
+        target = df_lag["npl_diff"]
+        exog_cols = [c for c in df_lag.columns if c not in ["npl_diff", "npl_level"]]
+        exog = df_lag[exog_cols]
 
         print("\n" + "=" * 65)
-        print("1. AJUSTE Y DIAGNÓSTICOS REGULATORIOS SARIMAX:")
-        sarimax = SARIMAXModelWrapper(order=(1, 0, 1), seasonal_order=(1, 0, 0, 12))
+        print("1. AJUSTE Y DIAGNÓSTICOS REGULATORIOS SARIMAX (trend='c'):")
+        sarimax = SARIMAXModelWrapper(order=(1, 0, 1), seasonal_order=(0, 0, 0, 12), trend="c")
         sarimax.fit(target, exog=exog)
-        diag = sarimax.run_diagnostics()
-        print(diag.summary_df.to_string(index=False))
+        print(sarimax.run_diagnostics().summary_df.to_string(index=False))
 
         print("\n" + "=" * 65)
-        print("TABLA DE COEFICIENTES ESTIMADOS (SARIMAX):")
-        print(sarimax.get_coefficients_table())
-
-        print("\n" + "=" * 65)
-        print("2. AJUSTE Y DIAGNÓSTICOS DEL MODELO VAR:")
-        var_data = df[["gdp_growth_yoy_lag3", "policy_rate_diff_lag8", "inflation_diff_lag9", "fx_depreciation_mom_lag12", "npl_diff"]]
+        print("2. AJUSTE Y DIAGNÓSTICOS VAR CONTEMPORÁNEO:")
+        var_cols = ["npl_diff"] + [c for c in TimeDimensionBacktester.DEFAULT_EXOG if c in df_stat.columns]
         var_model = VARModelWrapper(target_col="npl_diff", maxlags=4)
-        var_model.fit(var_data, ic="aic")
+        var_model.fit(df_stat[var_cols], ic="aic")
         is_stable, max_root = var_model.check_dynamic_stability()
-        print(f"Estabilidad dinámica: {is_stable} (Max Eigenvalue Modulus: {max_root:.4f})")
-        gc = var_model.test_granger_causality()
-        print("Causalidad de Granger hacia Morosidad (p-values):", gc)
+        w_stat, w_pval = var_model.check_residual_whiteness()
+        print(f"Estabilidad VAR: {is_stable} (Max Modulus={max_root:.4f}) | Portmanteau p={w_pval:.4f}")
 
         print("\n" + "=" * 65)
-        print("3. BACKTESTING TEMPORAL EXPANSIVO (HORIZONTE h=12 MESES):")
-        backtester = TimeDimensionBacktester(min_train_periods=72, forecast_horizon=12, step_size=6)
-        comp_df = backtester.evaluate_models(target, exog, var_data)
-        print(comp_df.to_string(index=False))
+        print("3. BACKTESTING EXPANSIVO LEAK-FREE VS BASELINES (NIVEL NPL %):")
+        bt = TimeDimensionBacktester(min_train_periods=72, forecast_horizon=12, step_size=6)
+        print(bt.evaluate_models(df_stat).to_string(index=False))

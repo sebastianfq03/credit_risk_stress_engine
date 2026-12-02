@@ -110,26 +110,60 @@ st.markdown("""
 def get_stress_tester() -> StressTester:
     return StressTester(
         processed_data_path=PROJECT_ROOT / "data/processed/macro_npl_processed.csv",
-        raw_data_path=PROJECT_ROOT / "data/raw/macro_npl_raw.csv"
+        raw_data_path=PROJECT_ROOT / "data/raw/macro_npl_raw.csv",
+        stationary_data_path=PROJECT_ROOT / "data/processed/macro_npl_stationary.csv",
+        metadata_path=PROJECT_ROOT / "data/processed/feature_metadata.json",
+        bundle_path=PROJECT_ROOT / "models/stress_models_bundle.joblib",
+        use_cache=True
     )
 
+
 @st.cache_data
-def load_historical_data() -> Tuple[pd.DataFrame, pd.DataFrame]:
+def load_historical_data() -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     raw_df = pd.read_csv(PROJECT_ROOT / "data/raw/macro_npl_raw.csv", index_col="date", parse_dates=True)
     proc_df = pd.read_csv(PROJECT_ROOT / "data/processed/macro_npl_processed.csv", index_col="date", parse_dates=True)
-    return raw_df, proc_df
+    bt_path = PROJECT_ROOT / "data/processed/backtest_results.csv"
+    ho_m_path = PROJECT_ROOT / "data/processed/holdout_2024_comparison.csv"
+    ho_s_path = PROJECT_ROOT / "data/processed/holdout_2024_series.csv"
+    bt_df = pd.read_csv(bt_path) if bt_path.exists() else pd.DataFrame()
+    ho_m_df = pd.read_csv(ho_m_path) if ho_m_path.exists() else pd.DataFrame()
+    ho_s_df = pd.read_csv(ho_s_path) if ho_s_path.exists() else pd.DataFrame()
+    return raw_df, proc_df, bt_df, ho_m_df, ho_s_df
 
 
 # =====================================================================
 # SIDEBAR: CONFIGURACIÓN DE ESCENARIOS Y PARÁMETROS BANCARIOS
 # =====================================================================
 
-st.sidebar.markdown("### 🏛️ Parámetros de la Cartera")
+st.sidebar.markdown("### 🏛️ Parámetros de la Cartera y Capital")
+uploaded_portfolio = st.sidebar.file_uploader(
+    "Cargar archivo de cartera (CSV/XLSX opcional):",
+    type=["csv", "xlsx"],
+    help="Columnas opcionales: portfolio_size_mm, lgd_pct, rwa_density_pct, current_cet1_ratio_pct"
+)
+default_port, default_lgd, default_rwa, default_cet1 = 5000.0, 75.0, 100.0, 12.5
+if uploaded_portfolio is not None:
+    try:
+        up_df = pd.read_csv(uploaded_portfolio) if uploaded_portfolio.name.endswith(".csv") else pd.read_excel(uploaded_portfolio)
+        if "portfolio_size_mm" in up_df.columns:
+            default_port = float(up_df["portfolio_size_mm"].iloc[0])
+        elif "exposicion_mm" in up_df.columns:
+            default_port = float(up_df["exposicion_mm"].sum())
+        if "lgd_pct" in up_df.columns:
+            default_lgd = float(up_df["lgd_pct"].iloc[0])
+        if "rwa_density_pct" in up_df.columns:
+            default_rwa = float(up_df["rwa_density_pct"].iloc[0])
+        if "current_cet1_ratio_pct" in up_df.columns:
+            default_cet1 = float(up_df["current_cet1_ratio_pct"].iloc[0])
+        st.sidebar.success("Parámetros de cartera cargados desde archivo.")
+    except Exception as exc:
+        st.sidebar.warning(f"No se pudo leer el archivo cargado ({exc}); se usan valores por defecto.")
+
 portfolio_size_input = st.sidebar.number_input(
     "Exposición Total Cartera (S/ Millones):",
     min_value=500.0,
     max_value=100000.0,
-    value=5000.0,
+    value=default_port,
     step=250.0,
     help="Exposición total de créditos de consumo y tarjetas de la institución."
 )
@@ -138,9 +172,27 @@ lgd_input = st.sidebar.slider(
     "Severidad de Pérdida (LGD %):",
     min_value=40.0,
     max_value=95.0,
-    value=75.0,
+    value=default_lgd,
     step=1.0,
-    help="Loss Given Default estimada para la cartera minorista no minorista / consumo."
+    help="Loss Given Default estimada para la cartera minorista / consumo."
+)
+
+rwa_density_input = st.sidebar.slider(
+    "Densidad de Ponderación RWA (%):",
+    min_value=50.0,
+    max_value=150.0,
+    value=default_rwa,
+    step=5.0,
+    help="Ponderador Basilea III (75% Minorista IRB/Estándar o 100% Consumo Consumo Tradicional)."
+)
+
+cet1_input = st.sidebar.slider(
+    "Ratio CET1 Inicial (%):",
+    min_value=8.0,
+    max_value=18.0,
+    value=default_cet1,
+    step=0.25,
+    help="Nivel base de Capital Ordinario Nivel 1 antes del shock."
 )
 
 st.sidebar.markdown("---")
@@ -171,23 +223,24 @@ if scenario_mode == "Personalizado (What-If)":
 else:
     active_custom_scenario = None
 
+tester = get_stress_tester()
+raw_data, processed_data, backtest_df, holdout_metrics_df, holdout_series_df = load_historical_data()
+
 st.sidebar.markdown("---")
-st.sidebar.caption("📌 Fuente Oficial: **BCRPData** & **SBS Perú**")
-st.sidebar.caption("🔬 Modelos: **SARIMAX (1,0,1)(1,0,0)₁₂** con Regresores Rezagados + **VAR(3)**")
+st.sidebar.caption("📌 Fuente Macro Oficial: **BCRPData API** | Morosidad SBS calibrada macro")
+st.sidebar.caption(f"🔬 Modelos: **SARIMAX (1,0,1) + Estacionalidad Determinística** + **VAR({tester.var_model.optimal_lag})**")
 
 
 # =====================================================================
 # EJECUCIÓN DEL MOTOR DE SIMULACIÓN
 # =====================================================================
 
-tester = get_stress_tester()
-raw_data, processed_data = load_historical_data()
-
-# Ejecutar proyecciones
 sim_results = tester.run_all_scenarios(
     custom_scenario=active_custom_scenario,
     portfolio_size_mm=portfolio_size_input,
     lgd_pct=lgd_input,
+    rwa_density_pct=rwa_density_input,
+    current_cet1_ratio_pct=cet1_input,
     save_results=False
 )
 
@@ -444,42 +497,40 @@ st.plotly_chart(fig, use_container_width=True)
 
 
 # =====================================================================
-# PESTAÑAS DETALLADAS: BALANCE NIIF 9, ECONOMETRÍA Y METODOLOGÍA
+# PESTAÑAS DETALLADAS: BALANCE NIIF 9, BACKTESTING, ECONOMETRÍA Y METODOLOGÍA
 # =====================================================================
 
-tab_balance, tab_econometrics, tab_methodology = st.tabs([
-    "📊 Impacto en Balance y Pérdida Esperada (NIIF 9)",
+tab_balance, tab_backtest, tab_econometrics, tab_methodology = st.tabs([
+    "📊 Balance NIIF 9 & Basilea III",
+    "📉 Backtesting Out-of-Sample & Hold-Out 2024",
     "🔬 Explicabilidad Econométrica (SARIMAX & VAR)",
     "📖 Marco Metodológico y Fuentes BCRP/SBS"
 ])
 
 
 # ---------------------------------------------------------------------
-# PESTAÑA 1: BALANCE NIIF 9
+# PESTAÑA 1: BALANCE NIIF 9 & BASILEA III
 # ---------------------------------------------------------------------
 with tab_balance:
-    st.markdown("#### Cuantificación de Provisiones Contables y Ratios de Solvencia")
-    
+    st.markdown("#### Cuantificación de Provisiones Contables y Solvencia CET1")
+
     col_t1_left, col_t1_right = st.columns([3, 2])
 
     with col_t1_left:
-        # Tabla comparativa de escenarios
         table_data = []
         for _, r in impact_df.iterrows():
             table_data.append({
                 "Escenario": r["scenario_name"],
                 "NPL Mes 12 (%)": f"{r['projected_npl_month12_pct']:.2f}%",
-                "NPL Pico (%)": f"{r['peak_npl_pct']:.2f}%",
                 "Δ NPL (bps)": f"{r['delta_npl_bps']:+.0f} bps",
-                "Δ Exposición Default": f"S/ {r['delta_defaulted_exposure_mm']:,.1f} MM",
                 "Provisiones Adicionales": f"S/ {r['additional_provisions_required_mm']:,.1f} MM",
                 "Total Provisiones": f"S/ {r['total_provisions_stressed_mm']:,.1f} MM",
-                "Hit CET1": f"{r['capital_cet1_impact_bps']:+.0f} bps"
+                "Impacto CET1 (bps)": f"{r['capital_cet1_impact_bps']:+.1f} bps",
+                "CET1 Post-Estrés": f"{r['post_stress_cet1_ratio_pct']:.2f}%"
             })
         st.dataframe(pd.DataFrame(table_data), use_container_width=True, hide_index=True)
 
     with col_t1_right:
-        # Gráfico de barras de provisiones requeridas
         prov_fig = go.Figure()
         colors = ["#10b981", "#f59e0b", "#ef4444", "#8b5cf6"]
         for idx, row in impact_df.iterrows():
@@ -505,14 +556,43 @@ with tab_balance:
         st.plotly_chart(prov_fig, use_container_width=True)
 
     st.info(
-        f"💡 **Interpretación Regulatoria:** Para una cartera de consumo de **S/ {portfolio_size_input:,.0f} MM** con una severidad "
-        f"LGD del **{lgd_input:.0f}%**, un shock severo requeriría provisiones totales por **S/ {sev_row['total_provisions_stressed_mm']:.1f} MM**, "
-        f"representando una absorción de capital de solvencia de **{sev_row['capital_cet1_impact_bps']:.0f} puntos básicos** sobre el ratio CET1."
+        f"💡 **Interpretación Regulatoria:** Para una cartera de consumo de **S/ {portfolio_size_input:,.0f} MM** "
+        f"(LGD = **{lgd_input:.0f}%**, Densidad RWA = **{rwa_density_input:.0f}%**, CET1 Inicial = **{cet1_input:.2f}%**), "
+        f"el escenario severo requiere **S/ {sev_row['total_provisions_stressed_mm']:.1f} MM** en provisiones totales "
+        f"(+**S/ {sev_row['additional_provisions_required_mm']:.1f} MM** incrementales), llevando el CET1 a **{sev_row['post_stress_cet1_ratio_pct']:.2f}%** "
+        f"({sev_row['capital_cet1_impact_bps']:+.1f} bps)."
     )
 
 
 # ---------------------------------------------------------------------
-# PESTAÑA 2: EXPLICABILIDAD ECONOMÉTRICA
+# PESTAÑA 2: BACKTESTING OUT-OF-SAMPLE VS BASELINES & HOLD-OUT 2024
+# ---------------------------------------------------------------------
+with tab_backtest:
+    st.markdown("#### Validación Temporal Expansiva (Zero Look-Ahead Leakage) frente a Baselines")
+    if not backtest_df.empty:
+        st.dataframe(backtest_df, use_container_width=True, hide_index=True)
+    else:
+        st.warning("Ejecuta `run_pipeline.py` para generar `backtest_results.csv`.")
+
+    if not holdout_metrics_df.empty and not holdout_series_df.empty:
+        st.markdown("#### Hold-Out Out-of-Time Estricto (Año 2024, h = 12 meses)")
+        c_ho1, c_ho2 = st.columns([1.2, 1.3])
+        with c_ho1:
+            st.dataframe(holdout_metrics_df, use_container_width=True, hide_index=True)
+        with c_ho2:
+            ho_fig = go.Figure()
+            ho_dates = pd.to_datetime(holdout_series_df["date"])
+            ho_fig.add_trace(go.Scatter(x=ho_dates, y=holdout_series_df["actual_npl_pct"], name="Observado", line=dict(color="#0f172a", width=3)))
+            ho_fig.add_trace(go.Scatter(x=ho_dates, y=holdout_series_df["naive_pred_pct"], name="Naive", line=dict(color="#94a3b8", dash="dot")))
+            ho_fig.add_trace(go.Scatter(x=ho_dates, y=holdout_series_df["ar1_pred_pct"], name="AR(1)", line=dict(color="#f59e0b", dash="dash")))
+            ho_fig.add_trace(go.Scatter(x=ho_dates, y=holdout_series_df["sarimax_pred_pct"], name="SARIMAX", line=dict(color="#7A121D", width=2.5)))
+            ho_fig.add_trace(go.Scatter(x=ho_dates, y=holdout_series_df["var_pred_pct"], name="VAR(p)", line=dict(color="#0284c7", dash="dashdot")))
+            ho_fig.update_layout(height=300, margin=dict(l=10, r=10, t=25, b=10), yaxis_title="NPL (%)", plot_bgcolor="#ffffff")
+            st.plotly_chart(ho_fig, use_container_width=True)
+
+
+# ---------------------------------------------------------------------
+# PESTAÑA 3: EXPLICABILIDAD ECONOMÉTRICA
 # ---------------------------------------------------------------------
 with tab_econometrics:
     st.markdown("#### Coeficientes y Diagnósticos del Modelo SARIMAX")
@@ -522,7 +602,6 @@ with tab_econometrics:
     with col_e1:
         st.markdown("**Tabla de Regresores Macroeconómicos Rezagados:**")
         coef_df = tester.sarimax_model.get_coefficients_table()
-        # Filtrar regresores macroeconómicos
         macro_coefs = coef_df[~coef_df.index.str.contains("ar|ma|sigma", regex=True)]
         st.dataframe(macro_coefs.style.format({
             "Coeficiente": "{:+.5f}",
@@ -540,27 +619,26 @@ with tab_econometrics:
 
     st.markdown("---")
     st.markdown("#### Funciones de Impulso-Respuesta Ortogonalizadas (VAR IRF - Cholesky)")
-    st.caption("Respuesta dinámica del cambio en la Morosidad (Δ NPL) ante un shock de 1 desviación estándar en las variables macroeconómicas:")
+    st.caption("Respuesta dinámica del cambio en la Morosidad (Δ NPL) ante un shock de 1 desviación estándar:")
 
     try:
         irf_res = tester.var_model.compute_irf(periods=18)
-        # Extraer respuesta de npl_diff
         target_name = "npl_diff"
         target_idx = tester.var_model.variables.index(target_name)
         irf_periods = np.arange(19)
-
+        var_subset = [v for v in tester.var_model.variables if v != target_name][:4]
+        title_map = {
+            "gdp_growth_yoy": "Shock en Crecimiento PBI YoY",
+            "policy_rate_diff": "Shock en Δ Tasa BCRP",
+            "inflation_diff": "Shock en Δ Inflación",
+            "fx_depreciation_mom": "Shock en Depreciación TC MoM",
+        }
         irf_fig = make_subplots(
             rows=2, cols=2,
-            subplot_titles=[
-                "Shock en Crecimiento PBI (lag 3)",
-                "Shock en Tasa BCRP (lag 8)",
-                "Shock en Aceleración Inflación (lag 9)",
-                "Shock en Depreciación TC (lag 12)"
-            ]
+            subplot_titles=[title_map.get(v, v) for v in var_subset]
         )
 
         coord_map = [(1, 1), (1, 2), (2, 1), (2, 2)]
-        var_subset = [v for v in tester.var_model.variables if v != target_name][:4]
 
         for i, var_name in enumerate(var_subset):
             v_idx = tester.var_model.variables.index(var_name)

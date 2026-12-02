@@ -1,0 +1,5 @@
+Modelo,Periodo,RMSE_pp,MAE_pp,MAPE_Nivel_pct,Perdida_Asim_2x,Theil_U_vs_Naive,DM_pval_vs_Naive
+Naive (Random Walk),2024-01 a 2024-12,0.3358,0.2907,5.65,0.3559,0.9999,1.0
+AR(1) Univariado,2024-01 a 2024-12,0.3105,0.281,5.39,0.3838,0.9246,0.2612
+SARIMAX Multivariado,2024-01 a 2024-12,0.5621,0.502,9.74,0.502,1.6738,0.0011
+VAR(p) Multivariado,2024-01 a 2024-12,1.0516,0.8539,16.78,0.857,3.1313,0.0044

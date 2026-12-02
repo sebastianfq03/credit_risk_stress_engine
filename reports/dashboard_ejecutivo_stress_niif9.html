@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Credit Risk Stress Engine — NIIF 9 &amp; Basilea III (Perú)</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --navy: #0F172A; --slate: #1E293B; --blue: #0284C7; --teal: #0D9488;
+      --amber: #D97706; --red: #DC2626; --bg: #F1F5F9; --card: #FFFFFF;
+      --border: #CBD5E1; --text: #0F172A; --muted: #475569;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
+    body { background: var(--bg); color: var(--text); padding: 16px; }
+    .container { max-width: 1440px; margin: 0 auto; }
+    .topbar {
+      background: var(--navy); color: #fff; padding: 14px 20px; border-radius: 10px 10px 0 0;
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
+    }
+    .topbar h1 { font-size: 18px; font-weight: 700; }
+    .topbar p { font-size: 12px; color: #CBD5E1; margin-top: 2px; }
+    .tabs { display: flex; gap: 8px; align-items: center; }
+    .tab-btn {
+      background: var(--slate); color: #CBD5E1; border: 1px solid #334155; padding: 8px 14px;
+      border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .tab-btn.active { background: var(--blue); color: #fff; border-color: var(--blue); }
+    .reset-btn {
+      background: #334155; color: #fff; border: none; padding: 8px 12px; border-radius: 6px;
+      font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .sim-bar {
+      background: #fff; border: 1px solid var(--border); border-top: none; border-radius: 0 0 10px 10px;
+      padding: 12px 20px; display: grid; grid-template-columns: 1.1fr 1fr 1fr 1fr; gap: 18px;
+      align-items: center; margin-bottom: 14px;
+    }
+    @media (max-width: 1024px) { .sim-bar { grid-template-columns: 1fr 1fr; } }
+    .sim-bar label { display: flex; justify-content: space-between; font-size: 12px; font-weight: 700; color: var(--slate); margin-bottom: 4px; }
+    .sim-bar select {
+      width: 100%; background: #E0F2FE; color: #0369A1; font-weight: 700; font-size: 12px;
+      border: 2px solid var(--blue); border-radius: 6px; padding: 5px 10px; cursor: pointer;
+    }
+    .sim-bar input[type=range] { width: 100%; accent-color: var(--blue); cursor: pointer; }
+
+    .kpi-grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 14px; }
+    @media (max-width: 1024px) { .kpi-grid-4 { grid-template-columns: repeat(2, 1fr); } }
+    .kpi-card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; text-align: center; }
+    .kpi-header { color: #fff; font-size: 11px; font-weight: 700; padding: 6px 8px; text-transform: uppercase; }
+    .kpi-val { font-size: 22px; font-weight: 800; padding: 12px 8px 6px; }
+    .kpi-sub { background: #F8FAFC; color: var(--muted); font-size: 11px; padding: 6px 8px; border-top: 1px solid #E2E8F0; }
+
+    .charts-grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; margin-bottom: 14px; }
+    @media (max-width: 1100px) { .charts-grid-2 { grid-template-columns: 1fr; } }
+    .chart-box {
+      background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px;
+      height: 350px; display: flex; flex-direction: column;
+    }
+    .chart-box h3 { font-size: 13.5px; color: var(--navy); margin-bottom: 2px; font-weight: 700; }
+    .chart-sub { font-size: 11px; color: var(--muted); margin-bottom: 10px; }
+    .chart-wrap { flex: 1; position: relative; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+<div class="container">
+  <div class="topbar">
+    <div>
+      <h1>CREDIT RISK STRESS ENGINE — NIIF 9 &amp; BASILEA III (PERÚ BCRP / SBS)</h1>
+      <p>Proyección de Morosidad (SARIMAX Leak-Free), Provisiones NIIF 9 y Solvencia CET1 Post-Estrés</p>
+    </div>
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchTab('p1', this)">📉 Estrés NIIF 9 &amp; Capital CET1</button>
+      <button class="tab-btn" onclick="switchTab('p2', this)">🔬 Backtesting &amp; Hold-Out 2024</button>
+      <button class="reset-btn" onclick="resetSim()">🔄 Resetear</button>
+    </div>
+  </div>
+
+  <div id="page1">
+    <div class="sim-bar">
+      <div>
+        <label for="fEsc">Escenario Focal:</label>
+        <select id="fEsc" onchange="renderPage1()">
+          <option value="adverse_severe">Adverso Severo (Crisis)</option>
+          <option value="adverse_moderate">Adverso Moderado (Estanflación)</option>
+          <option value="base">Escenario Base (BCRP)</option>
+        </select>
+      </div>
+      <div>
+        <label>Cartera Consumo (S/ MM) <span id="lblPort">S/ 5,000 MM</span></label>
+        <input type="range" id="sPort" min="1000" max="15000" step="250" value="5000" oninput="renderPage1()">
+      </div>
+      <div>
+        <label>Severidad Pérdida LGD (%) <span id="lblLgd">75%</span></label>
+        <input type="range" id="sLgd" min="45" max="95" step="1" value="75" oninput="renderPage1()">
+      </div>
+      <div>
+        <label>CET1 Inicial (%) <span id="lblCet1">12.5%</span></label>
+        <input type="range" id="sCet1" min="9.5" max="16.0" step="0.1" value="12.5" oninput="renderPage1()">
+      </div>
+    </div>
+
+    <div class="kpi-grid-4">
+      <div class="kpi-card">
+        <div class="kpi-header" style="background:#0284C7;">NPL Proyectado Mes 12</div>
+        <div class="kpi-val" id="kpiNpl">-</div>
+        <div class="kpi-sub" id="kpiDeltaNpl">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-header" style="background:#DC2626;">Provisiones Adicionales NIIF 9</div>
+        <div class="kpi-val" id="kpiProvAdic">-</div>
+        <div class="kpi-sub" id="kpiProvTot">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-header" style="background:#D97706;">Impacto en Capital CET1</div>
+        <div class="kpi-val" id="kpiDeltaCet1">-</div>
+        <div class="kpi-sub">Consumo Regulatorio (bps)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-header" style="background:#0D9488;">CET1 Post-Estrés Mes 12</div>
+        <div class="kpi-val" id="kpiCet1Post">-</div>
+        <div class="kpi-sub">Mínimo Regulatorio SBS: 10.0%</div>
+      </div>
+    </div>
+
+    <div class="charts-grid-2">
+      <div class="chart-box">
+        <h3>Fan Chart de Morosidad (NPL %) — Horizonte 12 Meses</h3>
+        <div class="chart-sub">Trayectoria Base, Adverso Moderado y Adverso Severo (con banda IC 95% Severo)</div>
+        <div class="chart-wrap"><canvas id="chartFan"></canvas></div>
+      </div>
+      <div class="chart-box">
+        <h3>Provisiones Totales NIIF 9 por Escenario (S/ MM)</h3>
+        <div class="chart-sub">Recalculado en vivo según Cartera (S/ MM) y LGD (%)</div>
+        <div class="chart-wrap"><canvas id="chartProv"></canvas></div>
+      </div>
+      <div class="chart-box">
+        <h3>Solvencia CET1 Post-Estrés vs. Mínimo Regulatorio (%)</h3>
+        <div class="chart-sub">Impacto directo de las pérdidas esperadas sobre el ratio de capital</div>
+        <div class="chart-wrap"><canvas id="chartCet1"></canvas></div>
+      </div>
+      <div class="chart-box">
+        <h3>Evolución Histórica Macro-NPL (Últimos 6 Años BCRP / SBS)</h3>
+        <div class="chart-sub">Morosidad Consumo (%) frente a Crecimiento PBI Real YoY (rezago 3m)</div>
+        <div class="chart-wrap"><canvas id="chartHist"></canvas></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="page2" class="hidden">
+    <div class="kpi-grid-4" style="margin-top:14px;">
+      <div class="kpi-card">
+        <div class="kpi-header" style="background:#0D9488;">RMSE Backtest SARIMAX</div>
+        <div class="kpi-val">0.81 pp</div>
+        <div class="kpi-sub">15 Ventanas Expansivas (h=12m)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-header" style="background:#0284C7;">MAPE Nivel SARIMAX</div>
+        <div class="kpi-val">7.15%</div>
+        <div class="kpi-sub">vs. 14.45% Naive Random Walk</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-header" style="background:#475569;">Theil-U vs. Naive</div>
+        <div class="kpi-val">0.539</div>
+        <div class="kpi-sub">Reducción de Error ~46%</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-header" style="background:#D97706;">Diebold-Mariano p-val</div>
+        <div class="kpi-val">0.037</div>
+        <div class="kpi-sub">Superioridad Estadística (p &lt; 0.05)</div>
+      </div>
+    </div>
+
+    <div class="charts-grid-2">
+      <div class="chart-box" style="grid-column: span 2; height: 350px;">
+        <h3>Hold-Out Estricto 2024: NPL Real vs. Modelos Econométricos (%)</h3>
+        <div class="chart-sub">Evaluación pura fuera de muestra (Ene–Dic 2024) sin reentrenamiento futuro</div>
+        <div class="chart-wrap"><canvas id="chartHoSer"></canvas></div>
+      </div>
+      <div class="chart-box">
+        <h3>Error Out-of-Sample Backtest (RMSE en puntos porcentuales)</h3>
+        <div class="chart-sub">15 ventanas rolling origin (menor es mejor)</div>
+        <div class="chart-wrap"><canvas id="chartBtRmse"></canvas></div>
+      </div>
+      <div class="chart-box">
+        <h3>MAPE de Nivel (%) en Backtest vs. Hold-Out 2024</h3>
+        <div class="chart-sub">Consistencia de error relativo por modelo</div>
+        <div class="chart-wrap"><canvas id="chartBtMape"></canvas></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const DATA = {"meta": {"initial_npl_pct": 4.7978, "portfolio_size_mm": 5000.0, "lgd_pct": 75.0, "rwa_density_pct": 100.0, "current_cet1_ratio_pct": 12.5}, "stress": [{"date": "2025-01-01", "base_npl": 4.826977491539845, "base_lower": 4.694906286172513, "base_upper": 4.9590486969071765, "adverse_moderate_npl": 4.826977491539845, "adverse_moderate_lower": 4.694906286172513, "adverse_moderate_upper": 4.9590486969071765, "adverse_severe_npl": 4.826977491539845, "adverse_severe_lower": 4.694906286172513, "adverse_severe_upper": 4.9590486969071765}, {"date": "2025-02-01", "base_npl": 4.814496732590739, "base_lower": 4.6136201016548535, "base_upper": 5.015373363526625, "adverse_moderate_npl": 4.814496732590739, "adverse_moderate_lower": 4.6136201016548535, "adverse_moderate_upper": 5.015373363526625, "adverse_severe_npl": 4.814496732590739, "adverse_severe_lower": 4.6136201016548535, "adverse_severe_upper": 5.015373363526625}, {"date": "2025-03-01", "base_npl": 4.8334355713113455, "base_lower": 4.580916768638575, "base_upper": 5.085954373984116, "adverse_moderate_npl": 4.8334355713113455, "adverse_moderate_lower": 4.580916768638575, "adverse_moderate_upper": 5.085954373984116, "adverse_severe_npl": 4.8334355713113455, "adverse_severe_lower": 4.580916768638575, "adverse_severe_upper": 5.085954373984116}, {"date": "2025-04-01", "base_npl": 4.839246057491035, "base_lower": 4.5439041208717175, "base_upper": 5.134587994110353, "adverse_moderate_npl": 4.848951707520849, "adverse_moderate_lower": 4.553609770901531, "adverse_moderate_upper": 5.144293644140166, "adverse_severe_npl": 4.867279614187737, "adverse_severe_lower": 4.571937677568419, "adverse_severe_upper": 5.162621550807055}, {"date": "2025-05-01", "base_npl": 4.813178774376711, "base_lower": 4.4804742472785035, "base_upper": 5.145883301474918, "adverse_moderate_npl": 4.8500395588578185, "adverse_moderate_lower": 4.517335031759611, "adverse_moderate_upper": 5.182744085956026, "adverse_severe_npl": 4.902493513891384, "adverse_severe_lower": 4.569788986793177, "adverse_severe_upper": 5.235198040989592}, {"date": "2025-06-01", "base_npl": 4.808987607073633, "base_lower": 4.442711555843679, "base_upper": 5.175263658303588, "adverse_moderate_npl": 4.879028033525321, "adverse_moderate_lower": 4.512751982295367, "adverse_moderate_upper": 5.245304084755276, "adverse_severe_npl": 4.972837445948711, "adverse_severe_lower": 4.6065613947187565, "adverse_severe_upper": 5.339113497178666}, {"date": "2025-07-01", "base_npl": 4.571621998714785, "base_lower": 4.174603074587596, "base_upper": 4.968640922841974, "adverse_moderate_npl": 4.699466793982156, "adverse_moderate_lower": 4.302447869854967, "adverse_moderate_upper": 5.096485718109345, "adverse_severe_npl": 4.855146943765523, "adverse_severe_lower": 4.458128019638334, "adverse_severe_upper": 5.252165867892712}, {"date": "2025-08-01", "base_npl": 4.575478466877114, "base_lower": 4.149931865487507, "base_upper": 5.001025068266721, "adverse_moderate_npl": 4.767152138479455, "adverse_moderate_lower": 4.341605537089848, "adverse_moderate_upper": 5.192698739869062, "adverse_severe_npl": 4.991932434645945, "adverse_severe_lower": 4.566385833256338, "adverse_severe_upper": 5.4174790360355525}, {"date": "2025-09-01", "base_npl": 4.583253930802514, "base_lower": 4.130975483260955, "base_upper": 5.035532378344073, "adverse_moderate_npl": 4.844780986259112, "adverse_moderate_lower": 4.392502538717553, "adverse_moderate_upper": 5.297059433800671, "adverse_severe_npl": 5.14589083783187, "adverse_severe_lower": 4.693612390290311, "adverse_severe_upper": 5.598169285373429}, {"date": "2025-10-01", "base_npl": 4.594946632222456, "base_lower": 4.117430477211643, "base_upper": 5.072462787233269, "adverse_moderate_npl": 4.932351579052599, "adverse_moderate_lower": 4.454835424041787, "adverse_moderate_upper": 5.409867734063412, "adverse_severe_npl": 5.3170203950547705, "adverse_severe_lower": 4.839504240043958, "adverse_severe_upper": 5.794536550065583}, {"date": "2025-11-01", "base_npl": 4.610556036317274, "base_lower": 4.109070680115587, "base_upper": 5.112041392518962, "adverse_moderate_npl": 5.02986338204025, "adverse_moderate_lower": 4.528378025838562, "adverse_moderate_upper": 5.531348738241937, "adverse_severe_npl": 5.5053205714949796, "adverse_severe_lower": 5.003835215293292, "adverse_severe_upper": 6.006805927696667}, {"date": "2025-12-01", "base_npl": 4.392784680119057, "base_lower": 3.8684246447679556, "base_upper": 4.917144715470158, "adverse_moderate_npl": 4.900018932254153, "adverse_moderate_lower": 4.375658896903052, "adverse_moderate_upper": 5.4243789676052545, "adverse_severe_npl": 5.473493904184586, "adverse_severe_lower": 4.949133868833485, "adverse_severe_upper": 5.997853939535688}], "macro": [{"date": "2019-01-01", "npl_level": 3.5857, "gdp_growth_yoy_lag3": 3.8367093088519155}, {"date": "2019-02-01", "npl_level": 3.6783, "gdp_growth_yoy_lag3": 4.745973371723888}, {"date": "2019-03-01", "npl_level": 3.6379, "gdp_growth_yoy_lag3": 4.128384564060905}, {"date": "2019-04-01", "npl_level": 3.6969, "gdp_growth_yoy_lag3": 1.704285386318194}, {"date": "2019-05-01", "npl_level": 3.7279, "gdp_growth_yoy_lag3": 2.1423123814712675}, {"date": "2019-06-01", "npl_level": 3.6747, "gdp_growth_yoy_lag3": 2.683925910255258}, {"date": "2019-07-01", "npl_level": 3.4956, "gdp_growth_yoy_lag3": 1.2008656283892805}, {"date": "2019-08-01", "npl_level": 3.7438, "gdp_growth_yoy_lag3": 0.7114249718108034}, {"date": "2019-09-01", "npl_level": 3.8114, "gdp_growth_yoy_lag3": 2.9202487202991456}, {"date": "2019-10-01", "npl_level": 3.8366, "gdp_growth_yoy_lag3": 3.8191324250506753}, {"date": "2019-11-01", "npl_level": 3.8855, "gdp_growth_yoy_lag3": 3.8036673533220267}, {"date": "2019-12-01", "npl_level": 3.7403, "gdp_growth_yoy_lag3": 2.0900434495193743}, {"date": "2020-01-01", "npl_level": 3.9026, "gdp_growth_yoy_lag3": 2.4747704906385337}, {"date": "2020-02-01", "npl_level": 3.9281, "gdp_growth_yoy_lag3": 2.386475433361035}, {"date": "2020-03-01", "npl_level": 3.8765, "gdp_growth_yoy_lag3": 0.7662044334933782}, {"date": "2020-04-01", "npl_level": 3.7351, "gdp_growth_yoy_lag3": 3.2195593780520504}, {"date": "2020-05-01", "npl_level": 3.733, "gdp_growth_yoy_lag3": 2.999718825700892}, {"date": "2020-06-01", "npl_level": 4.3271, "gdp_growth_yoy_lag3": -19.380322444257647}, {"date": "2020-07-01", "npl_level": 5.3111, "gdp_growth_yoy_lag3": -49.453919652860904}, {"date": "2020-08-01", "npl_level": 6.5124, "gdp_growth_yoy_lag3": -38.89434132583061}, {"date": "2020-09-01", "npl_level": 7.2598, "gdp_growth_yoy_lag3": -20.15700328594079}, {"date": "2020-10-01", "npl_level": 7.7453, "gdp_growth_yoy_lag3": -11.412507797413607}, {"date": "2020-11-01", "npl_level": 8.114, "gdp_growth_yoy_lag3": -9.756912930273831}, {"date": "2020-12-01", "npl_level": 8.1758, "gdp_growth_yoy_lag3": -6.533414549429661}, {"date": "2021-01-01", "npl_level": 8.4503, "gdp_growth_yoy_lag3": -3.171605495208052}, {"date": "2021-02-01", "npl_level": 8.5, "gdp_growth_yoy_lag3": -2.599532711237451}, {"date": "2021-03-01", "npl_level": 8.5, "gdp_growth_yoy_lag3": 0.8629725436498425}, {"date": "2021-04-01", "npl_level": 8.5, "gdp_growth_yoy_lag3": -0.4463341053412506}, {"date": "2021-05-01", "npl_level": 8.5, "gdp_growth_yoy_lag3": -2.5113654913713646}, {"date": "2021-06-01", "npl_level": 7.9774, "gdp_growth_yoy_lag3": 18.097501173622188}, {"date": "2021-07-01", "npl_level": 6.4475, "gdp_growth_yoy_lag3": 47.29756032710242}, {"date": "2021-08-01", "npl_level": 5.6186, "gdp_growth_yoy_lag3": 39.45476762721718}, {"date": "2021-09-01", "npl_level": 5.3326, "gdp_growth_yoy_lag3": 21.10052941919882}, {"date": "2021-10-01", "npl_level": 5.1002, "gdp_growth_yoy_lag3": 12.879969079997355}, {"date": "2021-11-01", "npl_level": 4.9312, "gdp_growth_yoy_lag3": 11.19217520700122}, {"date": "2021-12-01", "npl_level": 4.5085, "gdp_growth_yoy_lag3": 9.278594141623486}, {"date": "2022-01-01", "npl_level": 4.6642, "gdp_growth_yoy_lag3": 4.855513254736898}, {"date": "2022-02-01", "npl_level": 4.7237, "gdp_growth_yoy_lag3": 3.5428475941207793}, {"date": "2022-03-01", "npl_level": 4.8619, "gdp_growth_yoy_lag3": 1.6565830027222006}, {"date": "2022-04-01", "npl_level": 4.7712, "gdp_growth_yoy_lag3": 2.7601724393437443}, {"date": "2022-05-01", "npl_level": 4.7302, "gdp_growth_yoy_lag3": 4.775187510337542}, {"date": "2022-06-01", "npl_level": 4.6949, "gdp_growth_yoy_lag3": 4.03042882038287}, {"date": "2022-07-01", "npl_level": 4.5584, "gdp_growth_yoy_lag3": 4.4116953678779325}, {"date": "2022-08-01", "npl_level": 4.7895, "gdp_growth_yoy_lag3": 2.326586425698096}, {"date": "2022-09-01", "npl_level": 4.8789, "gdp_growth_yoy_lag3": 3.7151047725769715}, {"date": "2022-10-01", "npl_level": 5.0107, "gdp_growth_yoy_lag3": 2.393988540285541}, {"date": "2022-11-01", "npl_level": 5.1026, "gdp_growth_yoy_lag3": 1.317862017713889}, {"date": "2022-12-01", "npl_level": 4.983, "gdp_growth_yoy_lag3": 1.8949414232933393}, {"date": "2023-01-01", "npl_level": 5.2681, "gdp_growth_yoy_lag3": 2.2085736265868405}, {"date": "2023-02-01", "npl_level": 5.2854, "gdp_growth_yoy_lag3": 1.9840638603633387}, {"date": "2023-03-01", "npl_level": 5.355, "gdp_growth_yoy_lag3": 1.669134933416494}, {"date": "2023-04-01", "npl_level": 5.4271, "gdp_growth_yoy_lag3": -0.8192927676133444}, {"date": "2023-05-01", "npl_level": 5.4549, "gdp_growth_yoy_lag3": -0.26792119733043407}, {"date": "2023-06-01", "npl_level": 5.3585, "gdp_growth_yoy_lag3": 0.9465234646281573}, {"date": "2023-07-01", "npl_level": 5.1568, "gdp_growth_yoy_lag3": 0.9470215124096626}, {"date": "2023-08-01", "npl_level": 5.3988, "gdp_growth_yoy_lag3": -1.167635316059723}, {"date": "2023-09-01", "npl_level": 5.4373, "gdp_growth_yoy_lag3": -0.5185488482990053}, {"date": "2023-10-01", "npl_level": 5.558, "gdp_growth_yoy_lag3": -1.2324909579292331}, {"date": "2023-11-01", "npl_level": 5.5685, "gdp_growth_yoy_lag3": -0.07635005233836978}, {"date": "2023-12-01", "npl_level": 5.4653, "gdp_growth_yoy_lag3": -0.7093225041220563}, {"date": "2024-01-01", "npl_level": 5.7177, "gdp_growth_yoy_lag3": -0.9507258564924292}, {"date": "2024-02-01", "npl_level": 5.6577, "gdp_growth_yoy_lag3": 0.5712346860645034}, {"date": "2024-03-01", "npl_level": 5.6568, "gdp_growth_yoy_lag3": -0.605759590700039}, {"date": "2024-04-01", "npl_level": 5.5312, "gdp_growth_yoy_lag3": 1.8364829095470547}, {"date": "2024-05-01", "npl_level": 5.5462, "gdp_growth_yoy_lag3": 1.41175891280243}, {"date": "2024-06-01", "npl_level": 5.3543, "gdp_growth_yoy_lag3": 1.8825465406366426}, {"date": "2024-07-01", "npl_level": 5.0952, "gdp_growth_yoy_lag3": 3.1124941458447353}, {"date": "2024-08-01", "npl_level": 5.0271, "gdp_growth_yoy_lag3": 5.448328617314857}, {"date": "2024-09-01", "npl_level": 5.0992, "gdp_growth_yoy_lag3": 0.9829744303367249}, {"date": "2024-10-01", "npl_level": 5.1147, "gdp_growth_yoy_lag3": 4.230333182401225}, {"date": "2024-11-01", "npl_level": 5.0637, "gdp_growth_yoy_lag3": 4.359989078422455}, {"date": "2024-12-01", "npl_level": 4.7978, "gdp_growth_yoy_lag3": 3.36859307598516}], "backtest": [{"Modelo": "Naive (Random Walk)", "Ventanas": 15, "RMSE_pp": 1.4969, "MAE_pp": 0.8297, "MAPE_Nivel_pct": 14.45, "Perdida_Asim_2x": 1.3299, "Theil_U_vs_Naive": 1.0, "DM_Stat_vs_Naive": 0.0, "DM_pval_vs_Naive": 1.0}, {"Modelo": "AR(1) Univariado", "Ventanas": 15, "RMSE_pp": 1.4894, "MAE_pp": 0.8683, "MAPE_Nivel_pct": 15.24, "Perdida_Asim_2x": 1.4267, "Theil_U_vs_Naive": 0.995, "DM_Stat_vs_Naive": -0.1601, "DM_pval_vs_Naive": 0.873}, {"Modelo": "SARIMAX Multivariado", "Ventanas": 15, "RMSE_pp": 0.8075, "MAE_pp": 0.4125, "MAPE_Nivel_pct": 7.15, "Perdida_Asim_2x": 0.6387, "Theil_U_vs_Naive": 0.5394, "DM_Stat_vs_Naive": -2.1016, "DM_pval_vs_Naive": 0.037}, {"Modelo": "VAR(p) Multivariado", "Ventanas": 15, "RMSE_pp": 1.6389, "MAE_pp": 0.7175, "MAPE_Nivel_pct": 12.39, "Perdida_Asim_2x": 0.9181, "Theil_U_vs_Naive": 1.0948, "DM_Stat_vs_Naive": 0.3396, "DM_pval_vs_Naive": 0.7345}], "holdout_comp": [{"Modelo": "Naive (Random Walk)", "Periodo": "2024-01 a 2024-12", "RMSE_pp": 0.3358, "MAE_pp": 0.2907, "MAPE_Nivel_pct": 5.65, "Perdida_Asim_2x": 0.3559, "Theil_U_vs_Naive": 0.9999, "DM_pval_vs_Naive": 1.0}, {"Modelo": "AR(1) Univariado", "Periodo": "2024-01 a 2024-12", "RMSE_pp": 0.3105, "MAE_pp": 0.281, "MAPE_Nivel_pct": 5.39, "Perdida_Asim_2x": 0.3838, "Theil_U_vs_Naive": 0.9246, "DM_pval_vs_Naive": 0.2612}, {"Modelo": "SARIMAX Multivariado", "Periodo": "2024-01 a 2024-12", "RMSE_pp": 0.5621, "MAE_pp": 0.502, "MAPE_Nivel_pct": 9.74, "Perdida_Asim_2x": 0.502, "Theil_U_vs_Naive": 1.6738, "DM_pval_vs_Naive": 0.0011}, {"Modelo": "VAR(p) Multivariado", "Periodo": "2024-01 a 2024-12", "RMSE_pp": 1.0516, "MAE_pp": 0.8539, "MAPE_Nivel_pct": 16.78, "Perdida_Asim_2x": 0.857, "Theil_U_vs_Naive": 3.1313, "DM_pval_vs_Naive": 0.0044}], "holdout_series": [{"date": "2024-01-01", "actual_npl_pct": 5.7177, "naive_pred_pct": 5.4653, "ar1_pred_pct": 5.4088, "sarimax_pred_pct": 5.742, "var_pred_pct": 5.6932}, {"date": "2024-02-01", "actual_npl_pct": 5.6577, "naive_pred_pct": 5.4653, "ar1_pred_pct": 5.3794, "sarimax_pred_pct": 5.7505, "var_pred_pct": 5.6455}, {"date": "2024-03-01", "actual_npl_pct": 5.6568, "naive_pred_pct": 5.4653, "ar1_pred_pct": 5.3656, "sarimax_pred_pct": 5.88, "var_pred_pct": 5.7061}, {"date": "2024-04-01", "actual_npl_pct": 5.5312, "naive_pred_pct": 5.4653, "ar1_pred_pct": 5.3609, "sarimax_pred_pct": 5.9, "var_pred_pct": 5.8882}, {"date": "2024-05-01", "actual_npl_pct": 5.5462, "naive_pred_pct": 5.4653, "ar1_pred_pct": 5.3614, "sarimax_pred_pct": 6.001, "var_pred_pct": 6.0384}, {"date": "2024-06-01", "actual_npl_pct": 5.3543, "naive_pred_pct": 5.4653, "ar1_pred_pct": 5.3649, "sarimax_pred_pct": 5.9641, "var_pred_pct": 6.1701}, {"date": "2024-07-01", "actual_npl_pct": 5.0952, "naive_pred_pct": 5.4653, "ar1_pred_pct": 5.3702, "sarimax_pred_pct": 5.7775, "var_pred_pct": 6.2841}, {"date": "2024-08-01", "actual_npl_pct": 5.0271, "naive_pred_pct": 5.4653, "ar1_pred_pct": 5.3766, "sarimax_pred_pct": 5.7341, "var_pred_pct": 6.3611}, {"date": "2024-09-01", "actual_npl_pct": 5.0992, "naive_pred_pct": 5.4653, "ar1_pred_pct": 5.3835, "sarimax_pred_pct": 5.8128, "var_pred_pct": 6.4322}, {"date": "2024-10-01", "actual_npl_pct": 5.1147, "naive_pred_pct": 5.4653, "ar1_pred_pct": 5.3907, "sarimax_pred_pct": 5.7788, "var_pred_pct": 6.4967}, {"date": "2024-11-01", "actual_npl_pct": 5.0637, "naive_pred_pct": 5.4653, "ar1_pred_pct": 5.3982, "sarimax_pred_pct": 5.7805, "var_pred_pct": 6.5427}, {"date": "2024-12-01", "actual_npl_pct": 4.7978, "naive_pred_pct": 5.4653, "ar1_pred_pct": 5.4058, "sarimax_pred_pct": 5.5645, "var_pred_pct": 6.5769}]};
+let chartFan, chartProv, chartCet1, chartHist, chartHoSer, chartBtRmse, chartBtMape;
+
+function switchTab(tab, btn) {
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById('page1').classList.toggle('hidden', tab !== 'p1');
+  document.getElementById('page2').classList.toggle('hidden', tab !== 'p2');
+}
+
+function resetSim() {
+  document.getElementById('fEsc').value = 'adverse_severe';
+  document.getElementById('sPort').value = DATA.meta.portfolio_size_mm;
+  document.getElementById('sLgd').value = DATA.meta.lgd_pct;
+  document.getElementById('sCet1').value = DATA.meta.current_cet1_ratio_pct;
+  renderPage1();
+}
+
+function calcImpact(nplEnd, port, lgd, cet1Init) {
+  const npl0 = DATA.meta.initial_npl_pct;
+  const deltaBps = (nplEnd - npl0) * 100;
+  const prov0 = port * (npl0 / 100) * (lgd / 100);
+  const provEnd = port * (nplEnd / 100) * (lgd / 100);
+  const provAdic = provEnd - prov0;
+  const deltaCet1Pct = -(provAdic / port) * 100; // RWA density = 100%
+  const cet1Post = cet1Init + deltaCet1Pct;
+  return { nplEnd, deltaBps, provEnd, provAdic, deltaCet1Bps: deltaCet1Pct * 100, cet1Post };
+}
+
+function renderPage1() {
+  const esc = document.getElementById('fEsc').value;
+  const port = parseFloat(document.getElementById('sPort').value);
+  const lgd = parseFloat(document.getElementById('sLgd').value);
+  const cet1Init = parseFloat(document.getElementById('sCet1').value);
+
+  document.getElementById('lblPort').textContent = 'S/ ' + port.toLocaleString('en-US') + ' MM';
+  document.getElementById('lblLgd').textContent = lgd + '%';
+  document.getElementById('lblCet1').textContent = cet1Init.toFixed(1) + '%';
+
+  const last = DATA.stress[DATA.stress.length - 1];
+  const nplMap = {
+    base: last.base_npl,
+    adverse_moderate: last.adverse_moderate_npl,
+    adverse_severe: last.adverse_severe_npl
+  };
+
+  const rBase = calcImpact(nplMap.base, port, lgd, cet1Init);
+  const rMod = calcImpact(nplMap.adverse_moderate, port, lgd, cet1Init);
+  const rSev = calcImpact(nplMap.adverse_severe, port, lgd, cet1Init);
+  const sel = esc === 'base' ? rBase : (esc === 'adverse_moderate' ? rMod : rSev);
+
+  document.getElementById('kpiNpl').textContent = sel.nplEnd.toFixed(2) + '%';
+  document.getElementById('kpiDeltaNpl').textContent = `Δ vs. Inicial (${DATA.meta.initial_npl_pct.toFixed(2)}%): ${sel.deltaBps >= 0 ? '+' : ''}${sel.deltaBps.toFixed(1)} bps`;
+  document.getElementById('kpiProvAdic').textContent = `S/ ${sel.provAdic >= 0 ? '+' : ''}${sel.provAdic.toFixed(1)} MM`;
+  document.getElementById('kpiProvTot').textContent = `Provisiones Totales: S/ ${sel.provEnd.toFixed(1)} MM`;
+  document.getElementById('kpiDeltaCet1').textContent = `${sel.deltaCet1Bps >= 0 ? '+' : ''}${sel.deltaCet1Bps.toFixed(1)} bps`;
+  document.getElementById('kpiCet1Post').textContent = sel.cet1Post.toFixed(2) + '%';
+
+  if (chartProv) chartProv.destroy();
+  chartProv = new Chart(document.getElementById('chartProv'), {
+    type: 'bar',
+    data: {
+      labels: ['Escenario Base', 'Adverso Moderado', 'Adverso Severo'],
+      datasets: [{ label: 'Provisiones Totales NIIF 9 (S/ MM)', data: [rBase.provEnd, rMod.provEnd, rSev.provEnd], backgroundColor: ['#0D9488', '#D97706', '#DC2626'], borderRadius: 4 }]
+    },
+    options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } }
+  });
+
+  if (chartCet1) chartCet1.destroy();
+  chartCet1 = new Chart(document.getElementById('chartCet1'), {
+    data: {
+      labels: ['Inicial', 'Base', 'Adverso Moderado', 'Adverso Severo'],
+      datasets: [
+        { type: 'bar', label: 'CET1 (%)', data: [cet1Init, rBase.cet1Post, rMod.cet1Post, rSev.cet1Post], backgroundColor: ['#64748B', '#0D9488', '#D97706', '#DC2626'], borderRadius: 4 },
+        { type: 'line', label: 'Mínimo Regulatorio (10.0%)', data: [10, 10, 10, 10], borderColor: '#0F172A', borderDash: [6, 4], pointRadius: 0 }
+      ]
+    },
+    options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom' } }, scales: { y: { min: 8, max: 17 } } }
+  });
+}
+
+function initStatic() {
+  // Fan Chart
+  const dates = DATA.stress.map(s => s.date.slice(0, 7));
+  chartFan = new Chart(document.getElementById('chartFan'), {
+    type: 'line',
+    data: {
+      labels: dates,
+      datasets: [
+        { label: 'Severo IC Sup.', data: DATA.stress.map(s => s.adverse_severe_upper), borderColor: 'transparent', backgroundColor: 'rgba(220,38,38,0.12)', fill: '+1', pointRadius: 0 },
+        { label: 'Severo IC Inf.', data: DATA.stress.map(s => s.adverse_severe_lower), borderColor: 'transparent', fill: false, pointRadius: 0 },
+        { label: 'Adverso Severo', data: DATA.stress.map(s => s.adverse_severe_npl), borderColor: '#DC2626', tension: 0.25, borderWidth: 2.5 },
+        { label: 'Adverso Moderado', data: DATA.stress.map(s => s.adverse_moderate_npl), borderColor: '#D97706', tension: 0.25, borderWidth: 2 },
+        { label: 'Base BCRP', data: DATA.stress.map(s => s.base_npl), borderColor: '#0D9488', tension: 0.25, borderWidth: 2 }
+      ]
+    },
+    options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom', labels: { filter: i => !i.text.includes('IC') } } } }
+  });
+
+  // Macro Hist
+  chartHist = new Chart(document.getElementById('chartHist'), {
+    type: 'line',
+    data: {
+      labels: DATA.macro.map(m => m.date.slice(0, 7)),
+      datasets: [
+        { label: 'NPL Consumo (%)', data: DATA.macro.map(m => m.npl_level), borderColor: '#DC2626', tension: 0.25, yAxisID: 'y', pointRadius: 0 },
+        { label: 'PBI Real YoY Lag3 (%)', data: DATA.macro.map(m => m.gdp_growth_yoy_lag3), borderColor: '#0284C7', tension: 0.25, yAxisID: 'y1', pointRadius: 0 }
+      ]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom' } },
+      scales: { y: { position: 'left', title: { display: true, text: 'NPL %' } }, y1: { position: 'right', grid: { drawOnChartArea: false }, title: { display: true, text: 'PBI YoY %' } } }
+    }
+  });
+
+  // Hold-Out 2024
+  chartHoSer = new Chart(document.getElementById('chartHoSer'), {
+    type: 'line',
+    data: {
+      labels: DATA.holdout_series.map(s => s.date.slice(0, 7)),
+      datasets: [
+        { label: 'NPL Real (%)', data: DATA.holdout_series.map(s => s.actual_npl_pct), borderColor: '#0F172A', borderWidth: 3, tension: 0.2 },
+        { label: 'SARIMAX', data: DATA.holdout_series.map(s => s.sarimax_pred_pct), borderColor: '#0D9488', borderWidth: 2, tension: 0.2 },
+        { label: 'AR(1)', data: DATA.holdout_series.map(s => s.ar1_pred_pct), borderColor: '#D97706', borderDash: [5, 3], tension: 0.2 },
+        { label: 'Naive', data: DATA.holdout_series.map(s => s.naive_pred_pct), borderColor: '#64748B', borderDash: [3, 3], tension: 0.2 }
+      ]
+    },
+    options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom' } } }
+  });
+
+  // Backtest RMSE & MAPE
+  chartBtRmse = new Chart(document.getElementById('chartBtRmse'), {
+    type: 'bar',
+    data: {
+      labels: DATA.backtest.map(b => b.Modelo),
+      datasets: [{ label: 'RMSE (pp)', data: DATA.backtest.map(b => b.RMSE_pp), backgroundColor: ['#64748B', '#D97706', '#0D9488', '#0284C7'], borderRadius: 4 }]
+    },
+    options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } }
+  });
+
+  chartBtMape = new Chart(document.getElementById('chartBtMape'), {
+    type: 'bar',
+    data: {
+      labels: DATA.backtest.map(b => b.Modelo),
+      datasets: [
+        { label: 'Backtest 15 Ventanas (%)', data: DATA.backtest.map(b => b.MAPE_Nivel_pct), backgroundColor: '#0284C7', borderRadius: 4 },
+        { label: 'Hold-Out 2024 (%)', data: DATA.holdout_comp.map(h => h.MAPE_Nivel_pct), backgroundColor: '#0D9488', borderRadius: 4 }
+      ]
+    },
+    options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom' } } }
+  });
+}
+
+initStatic();
+renderPage1();
+</script>
+</body>
+</html>

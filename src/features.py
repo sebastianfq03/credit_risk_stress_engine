@@ -35,6 +35,21 @@ warnings.filterwarnings("ignore", category=UserWarning)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
+CALENDAR_EXOG_COLS = ["cal_gratificacion", "cal_arranque_anio"]
+
+
+def add_peruvian_calendar_dummies(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Genera indicadores estacionales determinísticos puramente de calendario (cero leakage):
+    - cal_gratificacion: julio y diciembre (amortiguación de mora por gratificaciones legales)
+    - cal_arranque_anio: enero y marzo (gastos de inicio de año y campaña escolar)
+    """
+    out = df.copy()
+    months = pd.DatetimeIndex(out.index).month
+    out["cal_gratificacion"] = months.isin([7, 12]).astype(float)
+    out["cal_arranque_anio"] = months.isin([1, 3]).astype(float)
+    return out
+
 
 # =====================================================================
 # 1. PRUEBAS DE RAÍZ UNITARIA (ADF + KPSS)
@@ -393,11 +408,27 @@ class CCFLagSelector:
         )
 
     @classmethod
+    def apply_lag_map(
+        cls,
+        stationary_df: pd.DataFrame,
+        lag_map: Dict[str, int]
+    ) -> pd.DataFrame:
+        """
+        Construye determinísticamente la matriz X_{t-k*} aplicando un diccionario
+        de rezagos previamente fijado en entrenamiento (cero look-ahead leakage).
+        """
+        lagged_cols = {}
+        for col, k in lag_map.items():
+            if col in stationary_df.columns:
+                lagged_cols[f"{col}_lag{int(k)}"] = stationary_df[col].shift(int(k))
+        return pd.DataFrame(lagged_cols, index=stationary_df.index)
+
+    @classmethod
     def build_optimal_lag_matrix(
         cls,
         target_series: pd.Series,
         exog_df: pd.DataFrame,
-        max_lags: int = 12
+        max_lags: int = 6
     ) -> Tuple[pd.DataFrame, Dict[str, CCFSelectionResult]]:
         """
         Genera la matriz de diseño X_{t-k*} desplazando cada variable macroeconómica
@@ -507,15 +538,18 @@ class FeatureEngineeringPipeline:
     def run(
         self,
         vif_threshold: float = 5.0,
-        max_lags: int = 12,
+        max_lags: int = 6,
+        ccf_train_end: Optional[str] = None,
         save_artifacts: bool = True
     ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
         """
         Ejecuta el pipeline econométrico integral.
 
-        Returns:
-            processed_df: DataFrame con series estacionarias y rezagos óptimos.
-            metadata: Diccionario con tests de estacionariedad, rezagos y VIF.
+        Args:
+            vif_threshold: Umbral máximo de VIF permitido.
+            max_lags: Máximo de rezagos evaluados en la CCF (<= 6m para garantizar transmisión en horizonte 12m).
+            ccf_train_end: Fecha de corte opcional (YYYY-MM-DD) para estimar CCF sin fuga out-of-sample.
+            save_artifacts: Si True, persiste CSVs estacionarios, rezagados y metadata JSON.
         """
         logger.info(">>> Iniciando Pipeline de Ingeniería Econométrica (src/features.py)...")
 
@@ -547,12 +581,18 @@ class FeatureEngineeringPipeline:
         ]
         available_exog = [c for c in candidate_exog_cols if c in transformed_df.columns]
 
-        logger.info(f"Paso 4: Calculando Correlación Cruzada (CCF) de {available_exog} contra {target_var}...")
-        lag_matrix, ccf_results = CCFLagSelector.build_optimal_lag_matrix(
-            target_series=transformed_df[target_var],
-            exog_df=transformed_df[available_exog],
+        ccf_source = transformed_df.loc[:ccf_train_end] if ccf_train_end else transformed_df
+        logger.info(
+            f"Paso 4: Calculando Correlación Cruzada (CCF) de {available_exog} contra {target_var} "
+            f"(max_lags={max_lags}, n={len(ccf_source)})..."
+        )
+        _, ccf_results = CCFLagSelector.build_optimal_lag_matrix(
+            target_series=ccf_source[target_var],
+            exog_df=ccf_source[available_exog],
             max_lags=max_lags
         )
+        lag_map = {k: int(v.optimal_lag) for k, v in ccf_results.items()}
+        lag_matrix = CCFLagSelector.apply_lag_map(transformed_df[available_exog], lag_map)
 
         # 5. Control de Multicolinealidad (VIF)
         logger.info(f"Paso 5: Evaluando Variance Inflation Factor (VIF < {vif_threshold})...")
@@ -563,11 +603,15 @@ class FeatureEngineeringPipeline:
             protected_features=[]
         )
 
-        # 6. Consolidación de dataset procesado
-        # Incluimos: Target (npl_diff, npl_level), exógenas rezagadas seleccionadas
+        # 6. Consolidación de dataset estacionario contemporáneo (para VAR) y rezagado (para SARIMAX)
+        stationary_df = transformed_df[["npl_level", "npl_diff"] + available_exog].dropna()
+        stationary_df.index.name = "date"
+
+        cal_df = add_peruvian_calendar_dummies(pd.DataFrame(index=final_X.index))
         processed_df = pd.concat([
             transformed_df[["npl_diff", "npl_level"]],
-            final_X
+            final_X,
+            cal_df[CALENDAR_EXOG_COLS],
         ], axis=1).dropna()
         processed_df.index.name = "date"
 
@@ -577,6 +621,8 @@ class FeatureEngineeringPipeline:
             "sample_end": str(processed_df.index.max().date()),
             "total_observations": int(len(processed_df)),
             "target_variable": target_var,
+            "max_lags_evaluated": int(max_lags),
+            "ccf_train_end": ccf_train_end,
             "raw_stationarity_tests": raw_stationarity_df.to_dict(orient="records"),
             "transformed_stationarity_tests": stat_eval_df.to_dict(orient="records"),
             "selected_lags": {
@@ -589,16 +635,20 @@ class FeatureEngineeringPipeline:
                 for k, v in ccf_results.items()
             },
             "final_vifs": final_vifs.to_dict(),
-            "final_features": list(final_X.columns)
+            "final_features": list(final_X.columns),
+            "calendar_features": list(CALENDAR_EXOG_COLS),
         }
 
         if save_artifacts:
             processed_file = self.processed_dir / "macro_npl_processed.csv"
             processed_df.to_csv(processed_file)
+            stationary_file = self.processed_dir / "macro_npl_stationary.csv"
+            stationary_df.to_csv(stationary_file)
             meta_file = self.processed_dir / "feature_metadata.json"
             with open(meta_file, "w", encoding="utf-8") as f:
                 json.dump(metadata, f, ensure_ascii=False, indent=2)
             logger.info(f"Dataset procesado exportado a: {processed_file}")
+            logger.info(f"Dataset estacionario VAR exportado a: {stationary_file}")
             logger.info(f"Metadata econométrica exportada a: {meta_file}")
 
         return processed_df, metadata
@@ -606,7 +656,7 @@ class FeatureEngineeringPipeline:
 
 if __name__ == "__main__":
     pipeline = FeatureEngineeringPipeline()
-    df_proc, meta = pipeline.run(vif_threshold=5.0, max_lags=12)
+    df_proc, meta = pipeline.run(vif_threshold=5.0, max_lags=6)
     print("\n" + "=" * 60)
     print("RESUMEN DE REZAGOS ÓPTIMOS (CCF):")
     for var, info in meta["selected_lags"].items():
